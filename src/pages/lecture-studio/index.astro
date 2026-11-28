@@ -1,0 +1,252 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro'
+import { getSeries } from '../../lib/content'
+const series = await getSeries()
+---
+<BaseLayout title="강의 도구">
+  <main class="lecture-studio">
+    <header><h1>강의 도구</h1><p>강의 PDF와 자막을 대조하고, 검토한 내용으로 보충 클립을 만드세요. 파일은 이 브라우저에서 처리합니다.</p></header>
+    <section>
+      <h2>강의 검증</h2>
+      <form id="review-form">
+        <label>참고 PDF<input name="pdf" type="file" accept=".pdf,application/pdf" required /></label>
+        <label>강의 자막<input name="cues" type="file" accept=".srt,.vtt" required /></label>
+        <label>원본 영상 (선택)<input name="lecture-video" type="file" accept="video/*,.mp4,.webm" /></label>
+        <div><button>PDF와 자막 대조</button></div>
+      </form>
+      <p id="review-status" role="status"></p>
+      <label id="candidate-field" hidden>검토할 발언<select id="candidate"></select></label>
+      <article id="evidence" hidden>
+        <h3 id="evidence-title"></h3>
+        <p id="claim"></p>
+        <video id="source-player" controls playsinline preload="metadata" hidden></video>
+        <button type="button" id="source-seek" hidden>해당 시점 재생</button>
+        <details open><summary>PDF 원문</summary><p id="excerpt"></p></details>
+        <button type="button" id="ai-review">선택 발언 내장 AI 검토</button>
+        <p id="ai-status" role="status"></p>
+        <p id="ai-result"></p>
+      </article>
+    </section>
+    <section>
+      <h2>보충 영상 생성</h2>
+      <form id="clip-form">
+        <label>제목<input name="title" maxlength="65" required /></label>
+        <label>보충 설명<textarea name="correction" rows="4" maxlength="300" required></textarea></label>
+        <label>출처 · 페이지 또는 삽입 시점<input name="reference" maxlength="140" required /></label>
+        <label>길이<select name="seconds"><option value="6">6초</option><option value="10">10초</option><option value="15">15초</option></select></label>
+        <label class="check"><input type="checkbox" required /> 원문과 최종 보충 문구를 확인했습니다.</label>
+        <div><button>720p 영상 만들기</button></div>
+      </form>
+      <p id="clip-status" role="status"></p>
+      <video id="clip-preview" controls playsinline hidden></video>
+      <a id="clip-download" hidden>영상 다운로드</a>
+    </section>
+    <section>
+      <h2>PDF와 블로그 초안</h2>
+      <form id="convert-form">
+        <label>PDF를 블로그 초안으로<input name="draft-pdf" type="file" accept=".pdf,application/pdf" required /></label>
+        <label>글 시리즈<select name="draft-series" required>{series.map(item => <option value={item.id}>{item.data.title}</option>)}</select></label>
+        <div><button>Markdown 초안 다운로드</button></div>
+      </form>
+      <p id="convert-status" role="status"></p>
+      <form id="slides-form">
+        <label>강의 제목<input name="slide-title" maxlength="100" required /></label>
+        <label>슬라이드 내용<textarea name="slide-text" rows="5" maxlength="24000" required placeholder="슬라이드마다 ## 제목을 입력한 후 본문을 작성하세요."></textarea></label>
+        <div><button>16:9 인쇄 화면 열기</button></div>
+      </form>
+      <p id="slides-status" role="status"></p>
+    </section>
+  </main>
+</BaseLayout>
+
+<script>
+  import { candidates, cueTime, inspectWithAI, parseCues, pdfPages, type Candidate } from '../../lib/lecture-review'
+  import { renderSupplement } from '../../lib/lecture-video'
+  const byId = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
+  const review = byId<HTMLFormElement>('review-form')
+  const reviewStatus = byId('review-status')
+  const candidate = byId<HTMLSelectElement>('candidate')
+  const clip = byId<HTMLFormElement>('clip-form')
+  const clipStatus = byId('clip-status')
+  const video = byId<HTMLVideoElement>('clip-preview')
+  const download = byId<HTMLAnchorElement>('clip-download')
+  const aiStatus = byId('ai-status')
+  const sourcePlayer = byId<HTMLVideoElement>('source-player')
+  const sourceSeek = byId<HTMLButtonElement>('source-seek')
+  let results: Candidate[] = []
+  let referenceName = ''
+  let videoUrl = ''
+  let sourceUrl = ''
+  const errorText = (error: unknown) => error instanceof Error ? error.message : '처리 중 오류가 발생했습니다.'
+  const field = (form: HTMLFormElement, name: string) => form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement
+  function showEvidence() {
+    const row = results[Number(candidate.value)]
+    if (!row) return
+    const reference = referenceName + ' · ' + row.page + '쪽 · ' + cueTime(row.cue.start)
+    byId('evidence-title').textContent = reference
+    byId('claim').textContent = row.cue.text
+    byId('excerpt').textContent = row.excerpts
+    byId('ai-result').textContent = ''
+    aiStatus.textContent = row.verifyValue ? '수치와 단위가 원문과 다른지 확인하세요.' : ''
+    field(clip, 'reference').value = reference
+  }
+  candidate.addEventListener('change', showEvidence)
+  sourceSeek.addEventListener('click', () => {
+    const row = results[Number(candidate.value)]
+    if (!row || sourcePlayer.readyState < 1) return
+    sourcePlayer.currentTime = Math.min(row.cue.start, sourcePlayer.duration)
+    void sourcePlayer.play().catch(() => {})
+  })
+  review.addEventListener('submit', async (event) => {
+    event.preventDefault()
+    const submit = review.querySelector('button')!
+    submit.disabled = true
+    byId('candidate-field').hidden = true
+    byId('evidence').hidden = true
+    reviewStatus.textContent = 'PDF 텍스트와 자막을 읽고 있습니다.'
+    try {
+      const data = new FormData(review)
+      const pdf = data.get('pdf') as File
+      const cues = data.get('cues') as File
+      const recording = data.get('lecture-video') as File
+      if (cues.size > 2 * 1024 ** 2) throw new Error('2 MB 이하 자막을 선택하세요.')
+      const [pages, text] = await Promise.all([pdfPages(pdf), cues.text()])
+      const lines = parseCues(text)
+      results = candidates(lines, pages).slice(0, 200)
+      referenceName = pdf.name
+      if (sourceUrl) URL.revokeObjectURL(sourceUrl)
+      sourcePlayer.pause()
+      sourcePlayer.removeAttribute('src')
+      sourceUrl = recording.size ? URL.createObjectURL(recording) : ''
+      if (sourceUrl) sourcePlayer.src = sourceUrl
+      sourcePlayer.hidden = sourceSeek.hidden = !sourceUrl
+      reviewStatus.textContent = '자막 ' + lines.length + '개 중 근거 페이지를 찾은 검토 후보 ' + results.length + '개'
+      candidate.replaceChildren(...results.map((row, index) => new Option(
+        (row.verifyValue ? '[수치 확인] ' : '') + cueTime(row.cue.start) + ' · ' + row.cue.text.slice(0, 65), String(index),
+      )))
+      byId('candidate-field').hidden = !results.length
+      byId('evidence').hidden = !results.length
+      if (results.length) showEvidence()
+    } catch (error) {
+      reviewStatus.textContent = errorText(error)
+    } finally { submit.disabled = false }
+  })
+  const aiButton = byId<HTMLButtonElement>('ai-review')
+  aiButton.addEventListener('click', async () => {
+    const row = results[Number(candidate.value)]
+    if (!row) return
+    aiButton.disabled = true
+    aiStatus.textContent = '브라우저 내장 AI로 근거를 검토합니다.'
+    try {
+      const result = await inspectWithAI(row)
+      if (row !== results[Number(candidate.value)]) return
+      aiStatus.textContent = result ? '검토 후보입니다. 근거와 보충 문구를 확인하세요.' : 'PDF 원문에서 확인할 수 있는 오류 근거를 찾지 못했습니다.'
+      if (result) {
+        byId('ai-result').textContent = result.reason + ' · 원문 “' + result.evidence + '”'
+        if (!field(clip, 'correction').value) field(clip, 'correction').value = result.correction.slice(0, 300)
+      }
+    } catch (error) { aiStatus.textContent = errorText(error) }
+    finally { aiButton.disabled = false }
+  })
+  clip.addEventListener('submit', async (event) => {
+    event.preventDefault()
+    const submit = clip.querySelector('button')!
+    submit.disabled = true
+    clipStatus.textContent = '영상 생성 중입니다. 완료될 때까지 이 탭을 열어 두세요.'
+    try {
+      const data = new FormData(clip)
+      const blob = await renderSupplement(
+        String(data.get('title')).trim(), String(data.get('correction')).trim(),
+        String(data.get('reference')).trim(), Number(data.get('seconds')),
+      )
+      if (videoUrl) URL.revokeObjectURL(videoUrl)
+      videoUrl = URL.createObjectURL(blob)
+      video.src = videoUrl
+      video.hidden = download.hidden = false
+      download.href = videoUrl
+      download.download = blob.type.startsWith('video/mp4') ? 'lecture-supplement.mp4' : 'lecture-supplement.webm'
+      clipStatus.textContent = '보충 영상을 생성했습니다.'
+    } catch (error) { clipStatus.textContent = errorText(error) }
+    finally { submit.disabled = false }
+  })
+  const convert = byId<HTMLFormElement>('convert-form')
+  convert.addEventListener('submit', async (event) => {
+    event.preventDefault()
+    const status = byId('convert-status')
+    const button = convert.querySelector('button')!
+    button.disabled = true
+    status.textContent = 'PDF를 읽고 있습니다.'
+    try {
+      const input = new FormData(convert)
+      const file = input.get('draft-pdf') as File
+      const pages = await pdfPages(file)
+      const title = file.name.replace(/\.pdf$/i, '').replace(/[\r\n]/g, ' ')
+      const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul' }).format(new Date())
+      const draft = '---\ntitle: ' + JSON.stringify(title) + '\ndate: ' + date +
+        '\nseries: ' + JSON.stringify(input.get('draft-series')) + '\ndraft: true\n---\n\n' +
+        pages.map((page, n) => '## ' + (n + 1) + '쪽\n\n' + page.replaceAll('<', '&lt;') + '\n\n').join('')
+      const objectUrl = URL.createObjectURL(new Blob([draft], { type: 'text/markdown;charset=utf-8' }))
+      const link = document.createElement('a')
+      link.href = objectUrl
+      link.download = 'lecture-draft.md'
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 30000)
+      status.textContent = '원문을 추출했습니다. 수식과 단락을 검토한 뒤 발행용으로 편집하세요.'
+    } catch (error) { status.textContent = errorText(error) }
+    finally { button.disabled = false }
+  })
+  const slidesForm = byId<HTMLFormElement>('slides-form')
+  slidesForm.addEventListener('submit', (event) => {
+    event.preventDefault()
+    const status = byId('slides-status')
+    const data = new FormData(slidesForm)
+    const title = String(data.get('slide-title'))
+    const source = String(data.get('slide-text')).trim()
+    const sections = source.split(/(?=^##[ \t]+)/m).filter(part => part.trim())
+    if (sections.length > 50 || sections.some(part => part.length > 600)) {
+      status.textContent = '최대 50장, 슬라이드 한 장당 600자 이하로 나누어 주세요.'
+      return
+    }
+    const printable = window.open('', '_blank')
+    if (!printable) { status.textContent = '인쇄 화면을 열 수 있도록 이 사이트의 팝업을 허용하세요.'; return }
+    printable.opener = null
+    const doc = printable.document
+    doc.title = title
+    const style = doc.createElement('style')
+    style.textContent = '@page{size:320mm 180mm;margin:0}*{box-sizing:border-box}body{margin:0;font:24px/1.5 system-ui,sans-serif;color:#132e31}section{width:320mm;min-height:179mm;padding:14mm 19mm;break-after:page;overflow-wrap:anywhere}section:last-child{break-after:auto}h1{font-size:38px}p{white-space:pre-wrap}button{margin:16px}@media print{button{display:none}}'
+    doc.head.append(style)
+    const print = doc.createElement('button')
+    print.textContent = '인쇄 / PDF로 저장'
+    print.onclick = () => printable.print()
+    doc.body.append(print)
+    for (const part of sections) {
+      const [, heading, body] = /^(?:##[ \t]+([^\n]+)\n?)?([\s\S]*)$/.exec(part.trim())!
+      const section = doc.createElement('section')
+      const headingElement = doc.createElement('h1')
+      headingElement.textContent = heading || title
+      const paragraph = doc.createElement('p')
+      paragraph.textContent = body.trim()
+      section.append(headingElement, paragraph)
+      doc.body.append(section)
+    }
+    status.textContent = '인쇄 화면에서 PDF로 저장할 수 있습니다.'
+  })
+</script>
+
+<style>
+  .lecture-studio { max-width: 920px; padding: 32px 22px 70px; margin: auto; }
+  header { margin-bottom: 26px; }
+  section { border: 1px solid var(--line, #71808055); border-radius: 14px; padding: clamp(16px, 4vw, 30px); margin: 24px 0; }
+  h2 { margin-top: 0; }
+  form { display: grid; gap: 12px; margin: 14px 0; }
+  label { display: grid; gap: 5px; font-weight: 620; }
+  [hidden] { display: none !important; }
+  .check { display: flex; align-items: center; gap: 9px; }
+  input:not([type=checkbox]), textarea, select, button { font: inherit; color: inherit; background: transparent; border: 1px solid #81949c85; border-radius: 8px; padding: 8px 12px; max-width: 100%; }
+  button { cursor: pointer; font-weight: 650; }
+  button:disabled { opacity: .5; cursor: wait; }
+  article { padding: 16px; margin-top: 12px; border: 1px solid #81949c85; border-radius: 8px; }
+  #excerpt { max-height: 240px; overflow: auto; white-space: pre-wrap; }
+  video { display: block; margin: 12px 0; max-width: 100%; }
+  #clip-download { text-decoration: underline; }
+</style>
