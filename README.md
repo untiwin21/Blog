@@ -161,3 +161,33 @@ python3 scripts/lecture/media.py render source.mp4 analysis/edit-plan.json expor
 ~~~
 
 분석은 발화 속도, 추임새 후보, PDF 페이지 후보와 무음 후보를 생성합니다. 편집 계획의 자막과 제목·설명을 확인하고, 잘라도 되는 구간만 `approved_cuts`에 `approved: true`로 지정합니다. 초 단위 원본 타임스탬프를 쓴 챕터와 영어 자막을 추가할 수 있습니다. 출력은 MP4, 자막, 첫 프레임 썸네일, 제목·설명 초안입니다. YouTube에서는 수동 업로드 후 일부 공개를 선택합니다.
+
+## 검수한 글의 자동 발행
+
+기존 GitHub Pages 워크플로가 main 변경 시와 매일 한국시간 오전 8시 17분 일정에 따라 빌드합니다. 게시한 원문은 평소와 같이 렌더링됩니다. 예약 글에는 발행 시각과 실제 검수 결과를 추가합니다.
+
+~~~yaml
+draft: true
+publication:
+  approved: true
+  publishAt: "2026-12-01T08:00:00+09:00"
+  review:
+    technical: true
+    sourceRights: true
+    editorial: true
+    privacy: true
+  sources: ["https://example.org/replace-with-your-source"]
+~~~
+
+기술 사실·수식과 출처·이미지 권리, 글 구성·문법과 개인정보를 확인한 뒤 심사를 통과한 항목만 `true`로 둡니다. 승인 또는 심사 플래그가 하나라도 빠지거나, 출처가 없거나, 발행 시각이 미래인 글은 공개 빌드에서 빠집니다.
+
+## 기술 검증 및 보충 영상
+
+로컬 Ollama 모델과 원본 강의 PDF, `media.py analyze`가 만든 시간 정보 포함 자막을 준비합니다. 먼저 검증 초안을 만들고, 직접 확인한 항목만 `approved: true`로 바꿉니다. 한국어를 지원하는 글꼴을 지정해 보충 MP4를 만듭니다.
+
+~~~bash
+python3 scripts/lecture/technical.py verify analysis/transcript.json slides.pdf review.json --model YOUR_LOCAL_MODEL
+python3 scripts/lecture/technical.py supplement review.json slides.pdf supplement --font /path/to/korean-font.ttc
+~~~
+
+후보마다 강의 원문 시간, PDF 쪽 번호와 원문 인용이 들어갑니다. PDF가 바뀌었거나 근거를 대조할 수 없으면 영상 출력이 중단됩니다. 보충 영상은 720p H.264 설명 슬라이드와 원본 삽입 시점을 담은 `inserts.json`으로 저장합니다.

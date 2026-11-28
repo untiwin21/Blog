@@ -28,6 +28,14 @@ const posts = defineCollection({
     tags: z.array(z.string()).optional(),
     youtube: z.url().optional(),
     draft: z.boolean().optional(),
+    publication: z.object({
+      approved: z.boolean(),
+      publishAt: z.string().regex(/T\d{2}:\d{2}.*(?:Z|[+-]\d{2}:\d{2})$/).pipe(z.iso.datetime({ offset: true })).transform(value => new Date(value)),
+      review: z.object({
+        technical: z.boolean(), sourceRights: z.boolean(), editorial: z.boolean(), privacy: z.boolean(),
+      }),
+      sources: z.array(z.url().refine(source => source.startsWith('https://'))).max(20),
+    }).optional(),
   }),
 });
 

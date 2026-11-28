@@ -1,5 +1,6 @@
 import { getCollection, type CollectionEntry } from 'astro:content';
 import type { ImageMetadata } from 'astro';
+import { canPublish } from './publication';
 import { url } from './url';
 
 export type Post = CollectionEntry<'posts'>;
@@ -8,9 +9,9 @@ export type Book = CollectionEntry<'books'>;
 
 const lastSegment = (id: string) => id.split('/').pop()!;
 
-// draft: true 인 글은 프로덕션 빌드에서 제외 (dev 서버에서는 보임)
+// 기존 글과 예약 발행 심사 상태를 함께 확인한다.
 export async function getPosts(): Promise<Post[]> {
-  return getCollection('posts', ({ data }) => (import.meta.env.PROD ? data.draft !== true : true));
+  return getCollection('posts', ({ data }) => (import.meta.env.PROD ? canPublish(data) : true));
 }
 
 export async function getSeries(): Promise<Series[]> {
