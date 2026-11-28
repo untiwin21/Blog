@@ -1,0 +1,28 @@
+{
+  "profile": "personal-lecture",
+  "title": "Dynamic Programming for Gridworld",
+  "slides": [
+    {
+      "title": "Reinforcement Learning",
+      "message": "From local backups to a global value function.",
+      "math": ["v_0 \\rightarrow v_1 \\rightarrow \\cdots \\rightarrow v_{\\pi}"]
+    },
+    {
+      "title": "The Gridworld",
+      "message": "Each move has a cost.",
+      "body": ["Two opposite corners are terminal.", "Each move pays a reward of −1. Crossing the boundary leaves the state unchanged.", "Under the uniform policy, each direction has probability 1/4."],
+      "source": {"label": "Sutton & Barto · Chapter 4", "url": "https://incompleteideas.net/book/the-book-2nd.html"}
+    },
+    {
+      "title": "The Bellman Backup",
+      "message": "Update one state using its successors.",
+      "body": ["For the episodic example, use γ = 1 and keep terminal values at zero."],
+      "math": ["v_{k+1}(s)=\\frac{1}{4}\\sum_{a\\in\\{N,S,E,W\\}}\\left[-1+v_k\\left(s'(s,a)\\right)\\right]"]
+    },
+    {
+      "title": "Iteration",
+      "message": "Values reveal the expected time to reach a terminal.",
+      "body": ["Initialize all values to zero.", "After one sweep, every nonterminal state has value −1.", "After the next sweep, neighbors of a terminal reach −1.75."]
+    }
+  ]
+}

@@ -411,3 +411,8 @@ $$
 로지스틱 회귀는 "확률은 선형식으로 바로 모델링할 수 없으니, 확률을 로짓으로 늘려 선형식과 범위를 맞춘다"는 아이디어에서 출발한다. 로그 오즈가 선형이라는 가정을 확률에 대해 풀면 시그모이드가 나오고, 그 결정 경계는 $\mathbf{w}^\top\mathbf{x} = 0$ 이라는 초평면이다. 이 형태는 같은 공분산의 가우시안 클래스를 가정한 베이즈 사후확률과도 정확히 일치한다.
 
 학습에 쓰는 BCE는 레이블이 베르누이 분포를 따른다는 가정 아래의 음의 로그 우도이고, 동시에 정답 분포와 예측 분포 사이의 교차 엔트로피다. 교차 엔트로피 최소화는 KL 발산 최소화와 같으므로, 결국 BCE를 줄이는 것은 모델의 예측 분포를 데이터의 분포에 맞추는 일이다. BCE는 볼록하고 gradient가 $X^\top(\hat{\mathbf{y}} - \mathbf{y})$ 라는 단순한 형태라서 경사하강법으로 안정적으로 학습되며, 여기에 사전확률을 더한 MAP가 정규화된 로지스틱 회귀다. 클래스가 여러 개면 시그모이드는 소프트맥스로, BCE는 범주형 교차 엔트로피로 자연스럽게 일반화되고, 이 "선형 점수 + 소프트맥스 + 교차 엔트로피" 조합은 신경망 분류기의 마지막 층에서 그대로 다시 만나게 된다.
+
+## 참고 자료
+
+- [Stanford CS229 · Supervised Learning](https://cs229.stanford.edu/main_notes.pdf) — 로짓, Bernoulli likelihood, 로지스틱 회귀.
+- [Dive into Deep Learning · Softmax Regression](https://d2l.ai/chapter_linear-classification/softmax-regression.html) — 다중 클래스 모델과 cross-entropy.

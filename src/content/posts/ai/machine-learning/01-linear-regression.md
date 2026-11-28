@@ -30,7 +30,7 @@ $$
 \min_{a,\,b} \sum_{i=1}^{n} \big(y_i - (ax_i + b)\big)^2
 $$
 
-여기서 "왜 절댓값이 아니라 하필 제곱인가"라는 의문이 들 수 있다. 계산이 편하다는 실용적인 이유도 있지만, 확률적인 근거도 있다. 데이터가 $y_i = \mathbf{w}^\top \mathbf{x}_i + \epsilon_i$, $\epsilon_i \sim \mathcal{N}(0, \sigma^2)$ 처럼 참값에 정규분포 노이즈가 더해져 생성된다고 가정하고 최대우도추정(Maximum Likelihood Estimation, MLE)을 하면, 로그 우도는
+여기서 "왜 절댓값이 아니라 하필 제곱인가"라는 의문이 들 수 있다. 계산이 편하다는 실용적인 이유도 있지만, 확률적인 근거도 있다. 데이터가 $y_i = \mathbf{w}^\top \mathbf{x}_i + \epsilon_i$, $\epsilon_i \sim \mathcal{N}(0, \sigma^2)$ 처럼 참값에 정규분포 노이즈가 독립이고 공통 분산을 가지며 각 입력에 조건부로 정규분포를 따른다고 가정하고 최대우도추정(Maximum Likelihood Estimation, MLE)을 하면, 로그 우도는
 
 $$
 \log L_{\mathbf{w}} = -n\log(\sqrt{2\pi}\,\sigma) - \frac{1}{2\sigma^2}\sum_{i=1}^{n}(y_i - \mathbf{w}^\top\mathbf{x}_i)^2
@@ -239,3 +239,8 @@ print(w)      # 경사하강법 해 (거의 같은 값)
 ## 마무리
 
 선형 회귀는 입력의 가중합으로 출력을 예측하는 모델이고, 학습은 잔차 제곱합을 최소화하는 가중치를 찾는 일이다. 행렬로 쓰면 이 문제는 $\min_{\mathbf{w}}\|\mathbf{y} - X\mathbf{w}\|^2$ 라는 한 줄이 되고, gradient를 0으로 놓아 얻은 정규방정식 $X^\top X\mathbf{w} = X^\top\mathbf{y}$ 는 대수적으로는 볼록함수의 최솟값, 기하적으로는 $\mathbf{y}$의 열공간 정사영, 확률적으로는 가우시안 노이즈 하의 최대우도추정이라는 세 가지 얼굴을 가진다. 같은 최솟값을 반복적으로 찾아가는 경사하강법은 학습률과 특성 스케일에 민감하지만, 이후 다루게 될 거의 모든 머신러닝 모델의 학습 방식이라는 점에서 선형 회귀에서 미리 익혀 둘 가치가 크다.
+
+## 참고 자료
+
+- [Stanford CS229 · Supervised Learning](https://cs229.stanford.edu/main_notes.pdf) — 최소제곱, 정규방정식, 가우시안 오차 가정에서의 최대우도.
+- [NumPy · Linear least squares](https://numpy.org/doc/stable/reference/generated/numpy.linalg.lstsq.html) — 열이 선형종속이거나 수치 조건이 나쁠 때 사용할 수 있는 최소제곱 풀이.

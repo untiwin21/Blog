@@ -1,0 +1,37 @@
+<section class="axis-demo" aria-labelledby="axis-demo-title">
+  <h3 id="axis-demo-title">실험 · 기준축을 옮기면 얼마나 달라질까?</h3>
+  <p>폭 80 mm, 높이 40 mm인 직사각형. 기준축을 도심축에서 평행하게 옮긴다.</p>
+  <label>도심축과의 거리 <input type="range" min="0" max="40" value="10" step="1" /><output data-offset>10 mm</output></label>
+  <svg viewBox="0 0 300 175" role="img" aria-label="직사각형 단면, 점선 도심축과 이동하는 기준축">
+    <rect x="73" y="36" width="154" height="80" rx="3" fill="#b9d8ef" stroke="#296c9c" />
+    <line x1="34" x2="264" y1="76" y2="76" stroke="#263b56" stroke-dasharray="6 5" stroke-width="2" />
+    <line data-axis x1="34" x2="264" y1="96" y2="96" stroke="#a13d22" stroke-width="2" />
+  </svg>
+  <p aria-live="polite"><strong>기준축에 대한 2차 모멘트</strong> <output data-moment>746,667 mm⁴</output></p>
+</section>
+<script>
+  for (const panel of document.querySelectorAll('.axis-demo')) {
+    const slider = panel.querySelector('input')!;
+    const axis = panel.querySelector('[data-axis]')!;
+    const offset = panel.querySelector('[data-offset]')!;
+    const moment = panel.querySelector('[data-moment]')!;
+    const format = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 0 });
+    function update() {
+      const d = slider.valueAsNumber;
+      const y = String(76 + 2 * d);
+      axis.setAttribute('y1', y);
+      axis.setAttribute('y2', y);
+      offset.textContent = d + ' mm';
+      moment.textContent = format.format(80 * 40 ** 3 / 12 + 80 * 40 * d ** 2) + ' mm⁴';
+    }
+    slider.addEventListener('input', update);
+    update();
+  }
+</script>
+<style>
+  .axis-demo { border: 1px solid var(--line, #aebed1); border-radius: 14px; padding: 18px; margin: 1.5rem 0; }
+  .axis-demo h3 { margin-top: 0; }
+  label { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  input { max-width: 45vw; }
+  svg { display: block; width: min(100%, 360px); margin: 12px auto; }
+</style>

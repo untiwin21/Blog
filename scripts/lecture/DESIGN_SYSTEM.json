@@ -1,0 +1,12 @@
+{
+  "profile": "personal-lecture",
+  "widthPt": 960,
+  "heightPt": 540,
+  "cover": "#0F2D36",
+  "paper": "#F5FAF6",
+  "accent": "#08786F",
+  "mint": "#AAE8C8",
+  "ink": "#172833",
+  "muted": "#49616A",
+  "font": "Segoe UI, Arial, sans-serif"
+}

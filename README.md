@@ -138,3 +138,26 @@ Books 페이지의 행 순서는 `src/config/books.ts`의 배열(교보문고 �
 - 코드 하이라이팅: Shiki (github-light / github-dark 듀얼 테마)
 - 폰트: Pretendard(본문), JetBrains Mono(코드)
 - 라이트/다크 모드: 시스템 설정을 따르고, 상단 토글로 바꾼 값은 브라우저에 저장
+
+## 로컬 강의 도구
+
+개인 강의용 레이아웃과 편집 규칙은 [PPT_STYLE.md](PPT_STYLE.md)에 기록되어 있습니다. PDF에는 Playwright의 Chromium과 Poppler의 `pdfinfo`가 필요합니다. 자체 Chromium 설치 경로는 `LECTURE_CHROMIUM`으로 지정할 수 있습니다.
+
+~~~bash
+npx playwright-core install chromium
+node scripts/lecture/print.mjs scripts/lecture/gridworld-example.json gridworld.pdf
+node scripts/lecture/convert.mjs pdf-to-draft gridworld.pdf gridworld-draft.md ai/machine-learning 'Gridworld'
+node scripts/lecture/convert.mjs slides-to-draft scripts/lecture/gridworld-example.json gridworld-notes.md ai/machine-learning
+node scripts/lecture/convert.mjs blog-to-outline src/content/posts/ai/machine-learning/01-linear-regression.md lecture-outline.json
+~~~
+
+`pdf-to-draft`는 PDF 텍스트를 추출합니다. 원본 수식과 도해는 직접 대조합니다. 슬라이드 JSON을 사용하면 LaTeX 원문과 출처를 초안에 보존합니다. 블로그에서 추출한 개요를 바탕으로 영어 제목·본문과 수식을 슬라이드 JSON에 편집한 후 렌더링합니다. 생성기는 검수 전인 글에 `draft: true`를 지정합니다.
+
+영상 처리에는 FFmpeg, FFprobe, Poppler가 필요합니다. `--transcript`로 시간과 문구를 담은 JSON 배열을 공급하거나, 로컬에 받아둔 faster-whisper 모델을 `--model`로 지정합니다. 강의 영상과 PDF가 있는 폴더에서 다음 명령을 실행합니다.
+
+~~~bash
+python3 scripts/lecture/media.py analyze source.mp4 slides.pdf analysis --transcript transcript.json
+python3 scripts/lecture/media.py render source.mp4 analysis/edit-plan.json export
+~~~
+
+분석은 발화 속도, 추임새 후보, PDF 페이지 후보와 무음 후보를 생성합니다. 편집 계획의 자막과 제목·설명을 확인하고, 잘라도 되는 구간만 `approved_cuts`에 `approved: true`로 지정합니다. 초 단위 원본 타임스탬프를 쓴 챕터와 영어 자막을 추가할 수 있습니다. 출력은 MP4, 자막, 첫 프레임 썸네일, 제목·설명 초안입니다. YouTube에서는 수동 업로드 후 일부 공개를 선택합니다.
