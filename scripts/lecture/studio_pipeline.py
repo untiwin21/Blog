@@ -185,9 +185,35 @@ def translate_batch(model, rows, offset, destination):
         "material. Preserve identifiers and numeric literals. In Korean use 에이전트 for agent, 상태 for state, "
         "보상 for reward, and 가치 반복 for value iteration if those source terms occur."
     )
+    glossary = {"value iteration": "가치 반복", "gridworld": "Gridworld", "state": "상태",
+                "agent": "에이전트", "reward": "보상", "damping ratio": "감쇠비"}
+
+    def required_terms(original):
+        if destination != "Korean":
+            return {}
+        return {term: rendered for term, rendered in glossary.items()
+                if re.search(r"\b" + re.escape(term) + r"s?\b", original, re.I)}
+
+    def standardize(original, value):
+        if not isinstance(value, str) or destination != "Korean":
+            return value
+        for term, rendered in required_terms(original).items():
+            if term != "gridworld":
+                value = re.sub(r"\b" + re.escape(term) + r"s?\b", rendered, value, flags=re.I)
+        return value
+
     def acceptable(original, value):
-        return (isinstance(value, str) and 0 < len(value.strip()) <= min(300, max(65, 2 * len(original))) and
-                re.findall(r"\d+(?:\.\d+)?", original) == re.findall(r"\d+(?:\.\d+)?", value))
+        if not isinstance(value, str) or not 0 < len(value.strip()) <= min(300, max(65, 2 * len(original))):
+            return False
+        if re.findall(r"\d+(?:\.\d+)?", original) != re.findall(r"\d+(?:\.\d+)?", value):
+            return False
+        if destination != "Korean":
+            return True
+        cleaned = value.replace(" ", "").casefold()
+        expected = required_terms(original)
+        return (all(word.replace(" ", "").casefold() in cleaned for word in expected.values()) and
+                all(word.replace(" ", "").casefold() not in cleaned
+                    for term, word in glossary.items() if term not in expected))
 
     result = model.generate(instruction, {"captions": [{"segment": index, "text": row["text"]}
                                                        for index, row in enumerate(rows, offset)]},
@@ -198,7 +224,8 @@ def translate_batch(model, rows, offset, destination):
             translated = {}
     except (TypeError, AttributeError, ValueError):
         translated = {}
-    candidates = [translated.get(index, {}).get("translation") for index in range(offset, offset + len(rows))]
+    candidates = [standardize(row["text"], translated.get(index, {}).get("translation"))
+                  for index, row in enumerate(rows, offset)]
     if (len(rows) > 1 and all(acceptable(row["text"], value) for row, value in zip(rows, candidates))
             and len(set(candidates)) == 1 and len({row["text"] for row in rows}) > 1):
         candidates = [None] * len(rows)
@@ -206,13 +233,14 @@ def translate_batch(model, rows, offset, destination):
     for row, value in zip(rows, candidates):
         if not acceptable(row["text"], value):
             single = model.generate(
-                "Translate this single subtitle into " + destination + " faithfully with no added material. "
-                "Preserve numbers as written and use 에이전트 for agent in Korean. Return {translation}.",
-                {"subtitle": row["text"]}, 400, object_schema({"translation": STR}),
+                "Translate the target subtitle into " + destination + ". Output only {translation}. Use the given glossary exactly, "
+                "preserve numbers and technical meaning. Do not add information.",
+                {"target": row["text"], "glossary": required_terms(row["text"])},
+                400, object_schema({"translation": STR}),
             )
-            value = single.get("translation")
+            value = standardize(row["text"], single.get("translation"))
         if not acceptable(row["text"], value):
-            raise ValueError("자막 번역이 구간별 내용 길이 또는 수치 보존 검사에 통과하지 못했습니다.")
+            raise ValueError("자막 번역이 구간별 내용 길이, 수치 또는 전공 용어의 검사에 통과하지 못했습니다.")
         output.append({**row, "text": value.strip()})
     return output
 

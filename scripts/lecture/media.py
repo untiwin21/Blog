@@ -85,7 +85,7 @@ def transcribe(video, model_name, glossary, language="ko"):
             for word in words:
                 group.append(word)
                 text = "".join(item.word for item in group)
-                if word.word.rstrip().endswith((".", "!", "?", "。")) or word.end - group[0].start >= 4.4 or len(text) >= 75:
+                if word.word.rstrip().endswith((".", "!", "?", "。")) or word.end - group[0].start >= 9 or len(text) >= 155:
                     groups.append((group[0].start, group[-1].end, text))
                     group = []
             if group:
