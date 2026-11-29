@@ -1,0 +1,51 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { byDateDesc, getPosts, getSeriesMap, postUrl } from '../lib/content';
+
+const [posts, series] = await Promise.all([getPosts(), getSeriesMap()]);
+---
+<BaseLayout title="글 검색" description="TW’s Blog의 공학 및 AI 기술 글을 검색합니다.">
+  <section class="search">
+    <h1>글 검색</h1>
+    <label for="query">제목, 시리즈, 전공 용어 검색</label>
+    <input id="query" type="search" autocomplete="off" />
+    <p id="search-summary" role="status">{posts.length}개 글</p>
+    <ul id="results">
+      {posts.sort(byDateDesc).map(post => {
+        const seriesTitle = series.get(post.data.series.id)?.data.title ?? '';
+        return (
+          <li data-keywords={[...(post.data.tags ?? []), post.body?.slice(0, 16000) ?? ''].join(' ')}>
+            <a href={postUrl(post, series)}>{post.data.title}</a>
+            <span>{seriesTitle}</span>
+          </li>
+        );
+      })}
+    </ul>
+  </section>
+</BaseLayout>
+
+<script>
+  const input = document.querySelector<HTMLInputElement>('#query');
+  const summary = document.querySelector('#search-summary');
+  const rows = Array.from(document.querySelectorAll<HTMLLIElement>('#results li'), node => ({
+    node, text: (node.textContent + ' ' + node.dataset.keywords).normalize('NFKC').toLowerCase(),
+  }));
+  input?.addEventListener('input', () => {
+    const terms = input.value.normalize('NFKC').toLowerCase().trim().split(/\s+/).filter(Boolean);
+    let matches = 0;
+    for (const row of rows) {
+      row.node.hidden = !terms.every(term => row.text.includes(term));
+      if (!row.node.hidden) matches++;
+    }
+    if (summary) summary.textContent = matches ? matches + '개 글' : '검색어와 일치하는 글이 없습니다.';
+  });
+</script>
+
+<style>
+  .search { max-width: 760px; margin: 2.5rem auto; padding: 0 1.25rem; }
+  input { display: block; font: inherit; color: inherit; background: transparent; border: 1px solid var(--border); border-radius: .4rem; width: 100%; margin-top: .5rem; padding: .55rem .85rem; }
+  ul { list-style: none; padding: 0; }
+  li { border-top: 1px solid var(--border); padding: .7rem 0; }
+  li span { display: block; font-size: .9rem; color: var(--text-muted); }
+  [hidden] { display: none; }
+</style>

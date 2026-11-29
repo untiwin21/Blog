@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Lecture Studio · TW’s Blog</title>
+  <link rel="stylesheet" href="/studio.css">
+  <script src="/studio.js" type="module"></script>
+</head>
+<body>
+  <header><a href="https://untiwin21.github.io/Blog/">TW’s Blog</a><span>개인 제작 도구</span></header>
+  <main>
+    <h1>Lecture Studio</h1>
+    <p id="connection" role="status">로컬 작업실에 연결 중입니다.</p>
+    <div id="workspace" hidden>
+      <div class="project-grid">
+        <aside aria-labelledby="project-list-heading">
+          <h2 id="project-list-heading">프로젝트</h2>
+          <ul id="project-list"></ul>
+          <button id="new-project" type="button">새 작업</button>
+        </aside>
+        <div>
+          <section id="upload-panel">
+            <h2>원본 등록</h2>
+            <form id="upload">
+              <label>작업 유형
+                <select name="kind">
+                  <option value="lecture">강의 영상 편집 및 자료 개선</option>
+                  <option value="pdf">강의 PDF 제작</option>
+                  <option value="blog">교재형 블로그 초안 제작</option>
+                </select>
+              </label>
+              <label id="recording-field">원본 영상 <input type="file" name="recording" accept="video/*,.mp4,.webm,.mov,.mkv" required></label>
+              <label>원본 자료 <input type="file" name="source" accept=".pdf" required></label>
+              <label id="language-field">강의 음성
+                <select name="language"><option value="ko">한국어</option><option value="en">영어</option></select>
+              </label>
+              <button type="submit">작업 등록</button>
+            </form>
+            <p id="upload-status" role="status"></p>
+          </section>
+          <section id="project" hidden>
+            <h2 id="subject"></h2>
+            <p id="job-status" role="status"></p>
+            <button type="button" id="retry" hidden>다시 실행</button>
+            <section id="preview" hidden>
+              <h3>영상 비교</h3>
+              <div class="video-grid">
+                <label>원본<video id="original" controls preload="none"></video></label>
+                <label>편집본<video id="edited" controls preload="metadata"></video></label>
+              </div>
+            </section>
+            <section id="review" hidden>
+              <h3>강의 분석</h3>
+              <p id="scope"></p>
+              <p id="feedback"></p>
+              <div id="findings"></div>
+            </section>
+            <section id="timeline" hidden>
+              <h3>편집 타임라인</h3>
+              <ol id="timeline-events"></ol>
+            </section>
+            <section id="results" hidden>
+              <h3>결과물</h3>
+              <ul id="files"></ul>
+            </section>
+          </section>
+        </div>
+      </div>
+      <details id="settings">
+        <summary>AI 실행 환경</summary>
+        <form id="settings-form">
+          <label>설치된 Ollama 모델 이름 <input name="model" maxlength="400" placeholder="예: qwen3:8b"></label>
+          <label>설치된 faster-whisper 모델 폴더 <input name="whisper" maxlength="400"></label>
+          <label>한글 글꼴 경로 (선택) <input name="font" maxlength="400"></label>
+          <button type="submit">설정 저장</button>
+        </form>
+        <p id="settings-status" role="status"></p>
+      </details>
+    </div>
+  </main>
+</body>
+</html>

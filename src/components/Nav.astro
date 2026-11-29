@@ -6,7 +6,7 @@ const items = [
   { key: '', label: 'Home' },
   ...CATEGORIES.map((c) => ({ key: c.key, label: c.label })),
   { key: 'books', label: 'Books' },
-  { key: 'lecture-studio', label: '강의 도구' },
+  { key: 'search', label: '검색' },
 ];
 // 현재 경로의 첫 세그먼트로 활성 메뉴 판단
 const current = stripBase(Astro.url.pathname).split('/').filter(Boolean)[0] ?? '';

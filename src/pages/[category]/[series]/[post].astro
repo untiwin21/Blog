@@ -1,5 +1,6 @@
 ---
 import { render } from 'astro:content';
+import { url } from '../../../lib/url';
 import BaseLayout from '../../../layouts/BaseLayout.astro';
 import Toc from '../../../components/Toc.astro';
 import YouTubeEmbed from '../../../components/YouTubeEmbed.astro';
@@ -38,7 +39,8 @@ const { post, series, prev, next, seriesMap } = Astro.props as {
   seriesMap: Map<string, Series>;
 };
 const { Content, headings } = await render(post);
-const { title, date, tags, youtube } = post.data;
+const { title, date, tags, youtube, lecturePdf, prerequisites, references, revisions } = post.data;
+const pdfUrl = lecturePdf?.startsWith('/') ? url(lecturePdf) : lecturePdf;
 const tocHeadings = headings.filter((h) => h.depth >= 2 && h.depth <= 3);
 ---
 
@@ -63,12 +65,26 @@ const tocHeadings = headings.filter((h) => h.depth >= 2 && h.depth <= 3);
         )
       }
 
+      {prerequisites?.length ? (
+        <aside class="lecture-material"><h2>선수 지식</h2><ul>{prerequisites.map(item => <li>{item}</li>)}</ul></aside>
+      ) : null}
+      {pdfUrl && <p class="lecture-material"><a href={pdfUrl}>강의자료 PDF 열기</a>{lecturePdf?.startsWith('/') && <> · <a href={pdfUrl} download>다운로드</a></>}</p>}
       {youtube && <YouTubeEmbed url={youtube} title={`${title} 강의 영상`} />}
 
       <div class="prose">
         <Content />
       </div>
 
+      {references?.length ? (
+        <section class="lecture-material"><h2>참고문헌 및 출처</h2>
+          <ul>{references.map(entry => <li><a href={entry.url}>{entry.label}</a></li>)}</ul>
+        </section>
+      ) : null}
+      {revisions?.length ? (
+        <details class="lecture-material"><summary>수정 이력</summary>
+          <ul>{revisions.map(revision => <li><time datetime={revision.date.toISOString()}>{formatDate(revision.date)}</time> · {revision.note}</li>)}</ul>
+        </details>
+      ) : null}
       <nav class="pager" aria-label="시리즈 내 이전/다음 글">
         {
           prev ? (
@@ -121,6 +137,8 @@ const tocHeadings = headings.filter((h) => h.depth >= 2 && h.depth <= 3);
 </script>
 
 <style>
+  .lecture-material { margin: 1.25rem 0; padding: .8rem 1rem; border: 1px solid var(--border); border-radius: .4rem; }
+  .lecture-material h2 { margin-top: 0; font-size: 1rem; }
   .post-layout {
     display: grid;
     grid-template-columns: minmax(0, var(--content-w)) 220px;

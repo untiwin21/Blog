@@ -191,3 +191,14 @@ python3 scripts/lecture/technical.py supplement review.json slides.pdf supplemen
 ~~~
 
 후보마다 강의 원문 시간, PDF 쪽 번호와 원문 인용이 들어갑니다. PDF가 바뀌었거나 근거를 대조할 수 없으면 영상 출력이 중단됩니다. 보충 영상은 720p H.264 설명 슬라이드와 원본 삽입 시점을 담은 `inserts.json`으로 저장합니다.
+
+### 개인 Lecture Studio
+
+공개 글은 GitHub Pages에서 읽고, 비공개 제작은 소유자 PC의 작업실에서 진행합니다. 작업실을 열려면 Windows에서 `scripts/lecture/Start-Lecture-Studio.cmd`를 실행합니다. 다른 운영체제에서는 `python scripts/lecture/studio_server.py`로 시작합니다. 서버는 127.0.0.1에만 바인딩하며 시작 시 열린 브라우저에만 작업 API 세션을 부여합니다. 브라우저를 닫아도 로컬 프로그램이 켜져 있는 동안 대기열을 처리합니다.
+
+한 번 필요한 준비는 Python 3.10 이상, Pillow, faster-whisper 및 로컬에 설치된 인식 모델, Ollama 및 설치된 로컬 언어 모델, FFmpeg/FFprobe, Poppler, 이 저장소의 Node 의존성과 Chromium입니다. PDF 렌더러가 시스템 Chromium을 사용해야 하면 `LECTURE_CHROMIUM`에 실행 파일 경로를 지정합니다. Studio의 실행 환경 항목에서 설치된 Ollama 모델 이름과 faster-whisper 모델 폴더를 지정합니다. 설치와 모델 다운로드는 Studio가 자동으로 수행하지 않습니다.
+
+- 강의 편집은 영상과 참고 PDF에서 시작합니다. 자동 자막·번역, 침묵 제거, 근거가 확인된 용어 표시, 챕터, 분석 보고서, MP4와 학습 자료를 프로젝트에 모읍니다.
+- 기술 검증의 현재 범위는 제공 자료와 발언의 대조입니다. 중요한 문구 변경은 검토 제안으로 남깁니다. 기술 검수 범위와 측정하지 못한 항목은 보고서에 표시합니다.
+- PDF·Markdown·텍스트를 별도로 등록해 강의 PDF 또는 교재형 초안을 제작할 수 있습니다. 생성된 글은 비공개 초안이며 공개 발행 심사를 마친 글에 기존 예약 발행 규칙을 적용합니다.
+- 첫 실행에서 정해지는 작업 폴더는 Windows의 `%LOCALAPPDATA%\TW-Lecture-Studio`, 기타 운영체제의 `~/TW-Lecture-Studio`입니다. 앱 실행에 문제가 있으면 `--data`로 별도 작업 폴더를 지정할 수 있습니다. 중단 후 다시 켜면 처리 중이던 작업을 저장된 단계부터 재개합니다.

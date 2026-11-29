@@ -3,9 +3,11 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 
 
 CHECKS = {
@@ -59,10 +61,10 @@ def segment_rows(rows, duration):
     return output
 
 
-def transcribe(video, model_name, glossary):
+def transcribe(video, model_name, glossary, language="ko"):
     from faster_whisper import WhisperModel
     model = WhisperModel(model_name, device="cpu", compute_type="int8", local_files_only=True)
-    segments, _ = model.transcribe(str(video), language="ko", word_timestamps=True,
+    segments, _ = model.transcribe(str(video), language=language, word_timestamps=True,
                                    initial_prompt=glossary[:1000] or None)
     return [{"start": segment.start, "end": segment.end, "text": segment.text}
             for segment in segments if segment.text.strip()]
@@ -170,7 +172,7 @@ def align(rows, kept):
         for row in rows:
             left, right = max(start, row["start"]), min(end, row["end"])
             if right - left >= .08:
-                shifted.append({"start": offset + left - start, "end": offset + right - start, "text": row["text"]})
+                shifted.append({**row, "start": offset + left - start, "end": offset + right - start})
         offset += end - start
     return shifted
 
@@ -203,12 +205,59 @@ def render(args):
     joins = "".join(f"[v{i}][a{i}]" for i in range(len(kept)))
     chain.append(f"{joins}concat=n={len(kept)}:v=1:a=1[outv][outa]")
     target = args.out / "lecture.mp4"
-    command += ["-filter_complex", ";".join(chain), "-map", "[outv]", "-map", "[outa]"]
-    for index, (_, language, _) in enumerate(caption_sets):
-        command += ["-map", f"{index + 1}:0", f"-metadata:s:s:{index}", f"language={language}"]
-    command += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-c:s", "mov_text",
-                "-map_metadata", "-1", "-movflags", "+faststart", str(target)]
-    run(*command, timeout=7200)
+    current_video = "outv"
+    raw_highlights = plan.get("highlights", [])
+    clean_highlights = segment_rows(raw_highlights, duration)
+    for raw, checked in zip(raw_highlights, clean_highlights):
+        if "nodes" in raw:
+            nodes = raw["nodes"]
+            if not isinstance(nodes, list) or not 2 <= len(nodes) <= 3 or not all(
+                isinstance(node, str) and 1 <= len(node) <= 24 for node in nodes
+            ):
+                raise ValueError("잘못된 개념 순서입니다.")
+            checked["nodes"] = nodes
+    highlights = align(clean_highlights, kept)
+    if highlights:
+        from PIL import ImageFont
+
+        font_path = getattr(args, "font", None)
+        if not font_path:
+            candidates = [
+                Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/malgun.ttf",
+                Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+            ]
+            font_path = next((path for path in candidates if path.is_file()), None)
+        if not font_path:
+            raise ValueError("강조 그래픽을 렌더링할 한국어 글꼴을 설정하세요.")
+        if len(highlights) > 120:
+            raise ValueError("영상 강조 구간은 최대 120개까지 렌더링할 수 있습니다.")
+        font = ImageFont.truetype(str(font_path), 29)
+        probe_stream = json.loads(run(
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height", "-of", "json", str(args.video),
+        ))["streams"][0]
+        with TemporaryDirectory() as workspace:
+            input_index = 1 + len(caption_sets)
+            for index, row in enumerate(highlights):
+                nodes = row.get("nodes")
+                steps = len(nodes) if nodes else 1
+                for step in range(steps):
+                    image = diagram_frame(nodes, step, font) if nodes else highlight_frame(row["text"], font)
+                    overlay = Path(workspace) / f"{index}-{step}.png"
+                    image.save(overlay)
+                    command += ["-i", str(overlay)]
+                    scaled_width = max(48, int(image.width * probe_stream["width"] / 1280))
+                    next_video = f"overlay{index}_{step}"
+                    interval = (row["end"] - row["start"]) / steps
+                    start, end = row["start"] + interval * step, row["start"] + interval * (step + 1)
+                    chain.append(f"[{input_index}:v]scale={scaled_width}:-1[badge{index}_{step}]")
+                    chain.append(f"[{current_video}][badge{index}_{step}]overlay=x=W-w-W/40:y=H/25:"
+                                 f"enable='gte(t,{start:.4f})*lt(t,{end:.4f})'[{next_video}]")
+                    current_video = next_video
+                    input_index += 1
+            write_movie(command, chain, current_video, caption_sets, target)
+    else:
+        write_movie(command, chain, current_video, caption_sets, target)
     expected = sum(end - start for start, end in kept)
     if abs(probe(target) - expected) > .25:
         raise ValueError("Export duration does not match the approved plan.")
@@ -218,7 +267,65 @@ def render(args):
     (args.out / "youtube-description.txt").write_text(
         f"{plan.get('title', args.video.stem)}\n\n{plan.get('description', '')}\n\n" + "\n".join(chapter_lines) +
         "\n\n공개 설정: 일부 공개 (수동 업로드)\n", encoding="utf-8")
-    write_json(args.out / "render-check.json", {"duration": probe(target), "expected_seconds": expected, "subtitle_tracks": len(caption_sets)})
+    streams = json.loads(run("ffprobe", "-v", "error", "-show_streams", "-of", "json", str(target)))["streams"]
+    actual_tracks = sum(stream["codec_type"] == "subtitle" for stream in streams)
+    if actual_tracks != len(caption_sets):
+        raise ValueError("렌더링한 MP4에서 자막 트랙이 누락되었습니다.")
+    write_json(args.out / "render-check.json", {
+        "duration": probe(target), "expected_seconds": expected, "subtitle_tracks": actual_tracks,
+        "rendered_highlights": len(highlights),
+        "rendered_diagrams": sum(bool(row.get("nodes")) for row in highlights),
+    })
+
+
+def highlight_frame(phrase, font):
+    from PIL import Image, ImageDraw
+
+    width = min(950, max(180, int(font.getlength(phrase)) + 44))
+    image = Image.new("RGBA", (width, 56), (15, 45, 54, 232))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, 4, 55), fill=(170, 232, 200, 255))
+    while font.getlength(phrase) > width - 32:
+        phrase = phrase[:-2] + "…"
+    draw.text((19, 28), phrase, font=font, anchor="lm", fill=(245, 250, 246, 255))
+    return image
+
+
+def diagram_frame(nodes, active, font):
+    from PIL import Image, ImageDraw
+
+    width = 850
+    image = Image.new("RGBA", (width, 94), (15, 45, 54, 238))
+    draw = ImageDraw.Draw(image)
+    gap = 28
+    cell = (width - 36 - gap * (len(nodes) - 1)) // len(nodes)
+    for index, node in enumerate(nodes):
+        x = 18 + index * (cell + gap)
+        reached = index <= active
+        fill = (170, 232, 200, 255) if reached else (40, 75, 84, 255)
+        text = (15, 45, 54, 255) if reached else (225, 238, 231, 255)
+        draw.rounded_rectangle((x, 18, x + cell, 76), radius=8, fill=fill)
+        while font.getlength(node) > cell - 16:
+            node = node[:-2] + "…"
+        draw.text((x + cell / 2, 47), node, font=font, anchor="mm", fill=text)
+        if index + 1 < len(nodes):
+            draw.line((x + cell + 5, 47, x + cell + gap - 6, 47), fill=fill, width=2)
+            draw.polygon(((x + cell + gap - 6, 47), (x + cell + gap - 13, 42), (x + cell + gap - 13, 52)), fill=fill)
+    return image
+
+
+def write_movie(command, chain, video, caption_sets, target):
+    command += ["-filter_complex_threads", "1"]
+    command += ["-map", f"[{video}]", "-map", "[outa]"]
+    for index, (_, language, _) in enumerate(caption_sets):
+        command += ["-map", f"{index + 1}:0", f"-metadata:s:s:{index}", f"language={language}"]
+    command += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-c:s", "mov_text",
+                "-map_metadata", "-1", "-movflags", "+faststart", str(target)]
+    with TemporaryDirectory() as workspace:
+        filters = Path(workspace) / "filters.txt"
+        filters.write_text(";".join(chain), encoding="ascii")
+        run(*command[:4], "-filter_complex_script", str(filters), *command[4:], timeout=7200)
+
 
 
 parser = argparse.ArgumentParser(description=__doc__)

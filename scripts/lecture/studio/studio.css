@@ -1,0 +1,34 @@
+:root { color: #172833; background: #f5faf6; font: 16px/1.55 "Segoe UI", system-ui, sans-serif; color-scheme: light; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+header { display: flex; gap: 1rem; align-items: center; padding: 1rem max(4vw, 1rem); background: #0f2d36; color: #aae8c8; }
+header a { color: inherit; font-weight: 700; }
+main { width: min(1160px, 94%); margin: 2rem auto 4rem; }
+h1 { line-height: 1.12; margin: 0 0 1rem; font-size: clamp(2rem, 5vw, 3.5rem); }
+h2, h3 { margin-top: 0; overflow-wrap: anywhere; }
+section, aside, details { padding: 1.25rem; border: 1px solid #c6d7ce; border-radius: .55rem; background: #fff; }
+section section { margin-top: 1rem; padding: 1rem; }
+.project-grid, .video-grid { display: grid; gap: 1rem; }
+.project-grid { grid-template-columns: minmax(12rem, 1fr) minmax(0, 3fr); align-items: start; }
+.video-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+video { width: 100%; background: #0f2d36; aspect-ratio: 16 / 9; }
+label, form { display: grid; gap: .45rem; }
+form { gap: .8rem; max-width: 41rem; }
+input, select, button { font: inherit; color: inherit; max-width: 100%; }
+input, select { border: 1px solid #9ab2a7; border-radius: .33rem; padding: .43rem .6rem; }
+button { justify-self: start; cursor: pointer; background: #08786f; color: white; border: 0; border-radius: .35rem; padding: .48rem .85rem; }
+button:disabled { opacity: .5; cursor: wait; }
+#project-list { list-style: none; padding: 0; }
+#project-list li + li { margin-top: .35rem; }
+#project-list button { background: #eaf4ef; color: #0f2d36; text-align: left; width: 100%; overflow-wrap: anywhere; }
+#project-list button[aria-current="true"] { box-shadow: inset 3px 0 #08786f; font-weight: 700; }
+#settings { margin-top: 1.2rem; }
+#settings[open] summary { margin-bottom: .8rem; }
+summary { cursor: pointer; font-weight: 650; }
+a { color: #00675f; }
+#findings article + article { border-top: 1px solid #c6d7ce; }
+#timeline li + li, #files li + li { margin-top: .4rem; }
+[hidden] { display: none !important; }
+@media (max-width: 680px) {
+  .project-grid, .video-grid { grid-template-columns: 1fr; }
+}

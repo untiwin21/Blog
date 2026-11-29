@@ -27,6 +27,12 @@ const posts = defineCollection({
     order: z.number().optional(),
     tags: z.array(z.string()).optional(),
     youtube: z.url().optional(),
+    lecturePdf: z.string().refine(value =>
+      /^\/lecture\/[a-zA-Z0-9/_-]+\.pdf$/.test(value) || /^https:\/\/[^\s]+\.pdf(?:[?#][^\s]*)?$/i.test(value),
+    ).optional(),
+    prerequisites: z.array(z.string()).max(10).optional(),
+    references: z.array(z.object({ label: z.string(), url: z.url().refine(value => value.startsWith('https://')) })).max(20).optional(),
+    revisions: z.array(z.object({ date: z.coerce.date(), note: z.string() })).optional(),
     draft: z.boolean().optional(),
     publication: z.object({
       approved: z.boolean(),
