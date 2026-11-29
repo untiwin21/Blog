@@ -1,6 +1,7 @@
 """Owner-local lecture jobs using Whisper, Ollama, FFmpeg and the existing PDF renderer."""
 
 import json
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import re
 import shutil
@@ -11,6 +12,9 @@ import urllib.request
 
 import media
 from technical import normalized, validate_finding
+from review_tools import NoRedirect, apply_caption_correction, external_references, signal_metrics
+from scenes import scene_spec
+from narration import voices
 
 
 SCRIPT = Path(__file__).resolve().parent
@@ -20,12 +24,44 @@ class ModelUnavailable(Exception):
     pass
 
 
+def object_schema(required, optional=None):
+    return {"type": "object", "properties": {**required, **(optional or {})},
+            "required": list(required), "additionalProperties": False}
+
+
+def array_schema(items, maximum=None):
+    return {"type": "array", "items": items, **({"maxItems": maximum} if maximum is not None else {})}
+
+
+STR, INT, NUM = ({"type": name} for name in ("string", "integer", "number"))
+CAPTION = object_schema({"segment": INT, "corrected": STR, "page": INT, "evidence": STR})
+FINDING = object_schema({"segment": INT, "page": INT, **dict.fromkeys(
+    ("claim", "evidence", "title", "reason", "correction", "category"), STR)})
+SCENE = object_schema({"kind": {"enum": ["step_response", "value_iteration", "two_link_arm",
+                                          "gradient_descent", "matrix_transform"]}},
+                      dict.fromkeys(("damping", "omega", "discount", "l1", "l2", "q1", "q2",
+                                     "start", "rate", "a", "b", "c", "d"), NUM))
+BATCH_SCHEMA = object_schema({"captions": array_schema(CAPTION), "findings": array_schema(FINDING, 8)}, {
+    "chapter": object_schema({"segment": INT, "title": STR}),
+    "highlight": object_schema({"segment": INT, "page": INT, "phrase": STR}, {"nodes": array_schema(STR)}),
+    "visual": object_schema({"segment": INT, "page": INT, "quote": STR, "concept": STR, "reason": STR, "scene": SCENE}),
+})
+ISSUES_SCHEMA = object_schema({"issues": array_schema(STR)})
+DIGEST_SCHEMA = object_schema({"digest": STR})
+SLIDE_SCHEMA = object_schema({"title": STR, "message": STR}, {
+    "layout": {"enum": ["single", "split", "derivation", "comparison"]},
+    "body": array_schema(STR), "math": array_schema(STR), "diagram": array_schema(STR),
+    "table": array_schema(array_schema(STR)),
+    "chart": object_schema({"xLabel": STR, "yLabel": STR, "points": array_schema(array_schema(NUM))}),
+})
+
+
 class StudioModel:
     def __init__(self, name):
         self.name = name
-        self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
-    def request(self, route, payload=None):
+    def request(self, route, payload=None, timeout=180):
         address = "http://127.0.0.1:11434/api/" + route
         request = urllib.request.Request(
             address,
@@ -33,7 +69,7 @@ class StudioModel:
             data=json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None,
         )
         try:
-            with self.http.open(request, timeout=180) as response:
+            with self.http.open(request, timeout=timeout) as response:
                 if response.geturl() != address:
                     raise ModelUnavailable("로컬 모델 주소가 변경되었습니다.")
                 return json.load(response)
@@ -44,12 +80,12 @@ class StudioModel:
         if not self.name:
             raise ModelUnavailable("Studio 설정에 Ollama 모델 이름을 지정하세요.")
         aliases = {self.name, self.name + ":latest"}
-        if not any(item.get("name") in aliases for item in self.request("tags").get("models", [])):
+        if not any(item.get("name") in aliases for item in self.request("tags", timeout=3).get("models", [])):
             raise ModelUnavailable("설정된 Ollama 모델이 설치되어 있지 않습니다.")
 
-    def generate(self, instructions, material, tokens=4000):
+    def generate(self, instructions, material, tokens=4000, schema=None):
         result = self.request("chat", {
-            "model": self.name, "format": "json", "stream": False,
+            "model": self.name, "format": schema or "json", "stream": False,
             "options": {"temperature": 0, "num_predict": tokens, "num_ctx": 12288},
             "messages": [
                 {"role": "system", "content": (
@@ -140,10 +176,52 @@ def indexed(values, segment_ids, field):
     return output
 
 
-def director(model, video, pdf, duration, transcript, pages):
+def translate_batch(model, rows, offset, destination):
+    ids = set(range(offset, offset + len(rows)))
+    segment_schema = object_schema({"segment": INT, "translation": STR})
+    instruction = (
+        "Translate each subtitle separately into " + destination + ". Return one {segment,translation} per input segment. "
+        "Translate only that segment's words. Never copy a different segment, fill missing words, or add explanatory "
+        "material. Preserve identifiers and numeric literals. In Korean use 에이전트 for agent, 상태 for state, "
+        "보상 for reward, and 가치 반복 for value iteration if those source terms occur."
+    )
+    def acceptable(original, value):
+        return (isinstance(value, str) and 0 < len(value.strip()) <= min(300, max(65, 2 * len(original))) and
+                re.findall(r"\d+(?:\.\d+)?", original) == re.findall(r"\d+(?:\.\d+)?", value))
+
+    result = model.generate(instruction, {"captions": [{"segment": index, "text": row["text"]}
+                                                       for index, row in enumerate(rows, offset)]},
+                            2200, object_schema({"captions": array_schema(segment_schema)}))
+    try:
+        translated = indexed(result.get("captions"), ids, "translations")
+        if set(translated) != ids:
+            translated = {}
+    except (TypeError, AttributeError, ValueError):
+        translated = {}
+    candidates = [translated.get(index, {}).get("translation") for index in range(offset, offset + len(rows))]
+    if (len(rows) > 1 and all(acceptable(row["text"], value) for row, value in zip(rows, candidates))
+            and len(set(candidates)) == 1 and len({row["text"] for row in rows}) > 1):
+        candidates = [None] * len(rows)
+    output = []
+    for row, value in zip(rows, candidates):
+        if not acceptable(row["text"], value):
+            single = model.generate(
+                "Translate this single subtitle into " + destination + " faithfully with no added material. "
+                "Preserve numbers as written and use 에이전트 for agent in Korean. Return {translation}.",
+                {"subtitle": row["text"]}, 400, object_schema({"translation": STR}),
+            )
+            value = single.get("translation")
+        if not acceptable(row["text"], value):
+            raise ValueError("자막 번역이 구간별 내용 길이 또는 수치 보존 검사에 통과하지 못했습니다.")
+        output.append({**row, "text": value.strip()})
+    return output
+
+
+def director(model, video, pdf, duration, transcript, pages, language="ko"):
     words = [set(re.findall(r"\w{3,}", page.casefold())) for page in pages]
     visual = visual_candidates(video, pdf, len(pages), duration)
-    captions, translations, findings, suggestions, concepts, overlays = [], [], [], [], [], []
+    captions, translations, findings, suggestions, concepts, overlays, scenes = [], [], [], [], [], [], []
+    translation_language = "Korean" if language == "en" else "English"
     reviewed = 0
     for offset in range(0, len(transcript), 12):
         batch = transcript[offset:offset + 12]
@@ -159,52 +237,58 @@ def director(model, video, pdf, duration, transcript, pages):
             nearby.update(pages_to_check)
             evidence.append({**row, "segment": index, "likely_screen_page": thumbnail_page, "text_candidates": pages_to_check})
         result = model.generate(
-            "Analyze the contiguous spoken lecture segments in Korean. Return captions with exactly one "
-            "{segment, english} per input segment, translating faithfully using contextual technical terms. "
-            "For a transcription spelling correction optionally include corrected, evidence and page. Only "
-            "suggest a minimal transcription spelling correction; do not change a technical claim. "
-            "Return findings [{segment,page,claim,evidence,title,reason,correction}] only for a potential "
-            "substantive issue with verbatim transcript claim and verbatim PDF evidence. A conflict does not "
-            "prove the PDF is correct. Include at most one chapter {segment,title} if a new concept starts "
-            "here, and at most one highlight {segment,page,phrase} if a short exact transcript term also "
-            "appears verbatim on the PDF and will assist understanding. You can instead attach nodes "
-            "to that highlight: 2 to 3 short exact PDF labels in verified sequential order, only when the "
-            "spoken passage explicitly describes that same process and timing. Do not invent a causal "
-            "sequence just because words coexist. Use empty findings if insufficient.",
-            {"segments": evidence, "pages": {n: pages[n - 1][:1200] for n in sorted(nearby)}},
+            "Analyze spoken lecture segments. Return captions as spelling corrections {segment,corrected,evidence,page}; "
+            "leave it empty if a minimal transcription correction is not supported. Never rewrite any technical claims. "
+            "Return findings [{segment,page,claim,evidence,title,reason,correction,category}] for discrepancies; "
+            "claim and evidence must be exact quotations from speech and PDF. Category is technical, explanation, wording or transcription. "
+            "Optionally return chapter {segment,title} or highlight {segment,page,phrase} with an exact PDF and spoken term. "
+            "For an engineering animation return visual {segment,page,quote,concept,reason,scene} only if motion would clarify the explanation. "
+            "Quote the provided PDF exactly. The scene is a schematic numerical illustration of the chosen concept. "
+            "Allowed kinds: step_response, value_iteration, two_link_arm, gradient_descent, matrix_transform. "
+            "Use default scene settings unless parameter units and values are explicit.",
+            {"segments": evidence, "pages": {n: pages[n - 1][:1200] for n in sorted(nearby)}}, 2300, BATCH_SCHEMA,
         )
-        translated = indexed(result.get("captions"), ids, "captions")
-        if set(translated) != ids:
-            raise ValueError("일부 구간의 영어 자막이 누락되었습니다.")
+        proposals = indexed(result.get("captions"), ids, "corrections")
+        batch_captions = []
         for index, row in enumerate(batch, offset):
-            edit = translated[index]
-            english = checked_text(edit["english"], 1000)
-            translations.append({**row, "text": english})
-            captions.append(row)
+            edit = proposals.get(index, {})
+            caption = row
             page = edit.get("page")
             if type(page) is int and page in nearby and edit.get("corrected") and edit.get("evidence"):
-                quote = checked_text(edit["evidence"], 250)
-                proposed = checked_text(edit["corrected"], 1000)
-                if quote in pages[page - 1] and proposed != row["text"]:
-                    suggestions.append({"segment": index, "start": row["start"], "original": row["text"],
-                                        "proposal": proposed, "page": page, "evidence": quote})
+                quote = edit["evidence"].strip() if isinstance(edit["evidence"], str) else ""
+                proposed = edit["corrected"].strip() if isinstance(edit["corrected"], str) else ""
+                if 0 < len(quote) <= 250 and 0 < len(proposed) <= 1000 and quote in pages[page - 1] and proposed != row["text"]:
+                    accepted = apply_caption_correction(row["text"], proposed, quote, pages[page - 1])
+                    suggestions.append({"segment": index, "start": row["start"], "end": row["end"],
+                                        "original": row["text"], "proposal": proposed, "applied": accepted,
+                                        "category": "transcription", "page": page, "evidence": quote})
+                    if accepted:
+                        caption = {**row, "text": proposed}
+            batch_captions.append(caption)
+        translations.extend(translate_batch(model, batch_captions, offset, translation_language))
+        captions.extend(batch_captions)
         for item in result.get("findings", [])[:12]:
             finding = validate_finding(item, transcript, pages, ids)
             if finding and finding["page"] in nearby:
+                category = item.get("category")
+                finding["category"] = category if category in {"technical", "explanation", "wording", "transcription"} else "needs_review"
+                finding["verification"] = "source_conflict_candidate"
                 findings.append(finding)
         chapter = result.get("chapter")
         if isinstance(chapter, dict) and type(chapter.get("segment")) is int and chapter["segment"] in ids:
             start = transcript[chapter["segment"]]["start"]
-            if not concepts or (start - concepts[-1]["start"] >= 10 and
-                                chapter.get("title") != concepts[-1]["title"]):
-                concepts.append({"start": start, "title": checked_text(chapter["title"], 90)})
+            title = chapter.get("title")
+            if isinstance(title, str) and 0 < len(title.strip()) <= 90 and (
+                not concepts or (start - concepts[-1]["start"] >= 10 and title != concepts[-1]["title"])
+            ):
+                concepts.append({"start": start, "title": title.strip()})
         highlight = result.get("highlight")
         if isinstance(highlight, dict):
             segment, page = highlight.get("segment"), highlight.get("page")
             if type(segment) is int and segment in ids and type(page) is int and page in nearby:
                 row = transcript[segment]
-                phrase = checked_text(highlight.get("phrase"), 65)
-                if phrase in normalized(row["text"]) and phrase in pages[page - 1]:
+                phrase = highlight.get("phrase")
+                if isinstance(phrase, str) and 0 < len(phrase.strip()) <= 65 and phrase in normalized(row["text"]) and phrase in pages[page - 1]:
                     overlay = {"start": row["start"], "end": min(row["end"], row["start"] + 4),
                                "text": phrase, "page": page}
                     nodes = highlight.get("nodes")
@@ -217,14 +301,112 @@ def director(model, video, pdf, duration, transcript, pages):
                             overlay["end"] - overlay["start"] >= 2):
                         overlay["nodes"] = nodes
                     overlays.append(overlay)
+        visual_plan = result.get("visual")
+        if isinstance(visual_plan, dict) and len(scenes) < 24:
+            segment, page = visual_plan.get("segment"), visual_plan.get("page")
+            if type(segment) is int and segment in ids and type(page) is int and page in nearby:
+                try:
+                    quote = checked_text(visual_plan.get("quote"), 250)
+                    if len(quote) < 12 or quote not in pages[page - 1]:
+                        raise ValueError("No matching source quotation")
+                    spec = scene_spec(visual_plan.get("scene"))
+                    start = transcript[segment]["start"]
+                    end = min(duration, transcript[offset + len(batch) - 1]["end"], start + 8)
+                    if end - start >= 2:
+                        scenes.append({"start": start, "end": end, "concept": checked_text(visual_plan.get("concept"), 90),
+                                       "reason": checked_text(visual_plan.get("reason"), 280), "evidence": {"page": page, "quote": quote},
+                                       "scene": spec, "purpose": "illustrative_animation", "mode": "overlay",
+                                       "keep_original_audio": True, "narration": False,
+                                       "verification": "source_link_and_numerical_schema_checked"})
+                except ValueError:
+                    pass
         reviewed += len(batch)
+
+    silences = media.silence_candidates(video, duration)
+    acoustic = signal_metrics(video, captions, silences)
+    references = external_references(pages)
+    excerpts = [{"title": source["title"], "url": source["url"], "excerpts": source["excerpts"][:3]}
+                for source in references if source["status"] == "consulted"]
+    oral_blocks = [" ".join(f"[{row['start']:.1f}s] {row['text']}" for row in captions[i:i + 16])
+                   for i in range(0, len(captions), 16)]
+    whole_review_status = "completed"
+    try:
+        oral_digest = source_digest(model, oral_blocks)
+        whole = model.generate(
+            "Produce a Korean whole-lecture review from the ordered spoken digest, selected PDF pages and supplied independent excerpts. "
+            "Return {concepts:[{label,requires:[prior label],start_seconds}], observations:[{category,reason}], external_findings:[{reference,quote,issue}]}. "
+            "category must be technical, explanation, wording or transcription. Examine contradiction, prerequisites, equations, logical order, "
+            "depth and examples. Each external finding needs the exact reference URL and a short verbatim quote from its supplied excerpts. "
+            "Use at most six concise observations. Treat independent findings as candidates; output empty arrays whenever evidence is missing.",
+            {"spoken": oral_digest, "pdf": {n + 1: page[:750] for n, page in enumerate(pages[:12])},
+             "local_findings": findings[:15], "references": excerpts},
+            1100, object_schema({
+                "concepts": array_schema(object_schema({"label": STR, "requires": array_schema(STR, 4), "start_seconds": NUM}), 10),
+                "observations": array_schema(object_schema({"category": STR, "reason": STR}), 6),
+                "external_findings": array_schema(object_schema({"reference": STR, "quote": STR, "issue": STR}), 5),
+            }),
+        )
+    except (ValueError, ModelUnavailable, KeyError, TypeError):
+        whole = {}
+        whole_review_status = "needs_review"
+    labels = {}
+    for concept in whole.get("concepts", [])[:40]:
+        try:
+            label = checked_text(concept["label"], 90)
+            start = concept["start_seconds"]
+            if type(start) in (int, float) and 0 <= start < duration:
+                labels[label] = {"label": label, "start_seconds": start, "requires": [
+                    item for item in concept["requires"] if isinstance(item, str) and item != label
+                ][:8]}
+        except (ValueError, KeyError, TypeError):
+            continue
+    for concept in labels.values():
+        concept["requires"] = [item for item in concept["requires"]
+                               if item in labels and labels[item]["start_seconds"] < concept["start_seconds"]]
+    cross_checks = []
+    for finding in whole.get("external_findings", [])[:15]:
+        try:
+            quote = checked_text(finding["quote"], 250)
+            source = next((source for source in excerpts if source["url"] == finding["reference"]), None)
+            if len(quote) >= 16 and source and any(quote in excerpt for excerpt in source["excerpts"]):
+                cross_checks.append({"reference": source["url"], "quote": quote,
+                                     "issue": checked_text(finding["issue"], 450), "status": "review_candidate"})
+        except (ValueError, KeyError, TypeError):
+            continue
+
+    narrations = []
+    voice_engine = voices(language) if scenes else None
+    if voice_engine:
+        for scene in scenes:
+            # Only add speech inside an observed and uncaptained pause that overlaps its animation.
+            for silent in silences:
+                start = max(scene["start"], silent["start"] + .25)
+                end = min(scene["end"], silent["end"] - .25)
+                if end - start < 3 or any(row["start"] < end and row["end"] > start for row in captions):
+                    continue
+                result = model.generate(
+                    "Decide whether a brief spoken explanation is genuinely needed during this animation. "
+                    "Return {text:null} if the presenter already explained it. Otherwise return one brief "
+                    "sentence supported by the exact supplied source excerpt. Do not introduce new facts or correct the speaker.",
+                    {"language": language, "scene": scene["scene"], "evidence": scene["evidence"]["quote"],
+                     "nearby": [row["text"] for row in captions if row["end"] > start - 12 and row["start"] < end + 12]},
+                    220, object_schema({"text": {"type": ["string", "null"]}}),
+                )
+                text = result.get("text")
+                if isinstance(text, str) and 3 <= len(text) <= min(140, int((end - start) * (14 if language == "en" else 8))) and "\n" not in text:
+                    scene["narration"] = True
+                    narrations.append({"start": start, "end": end, "text": text,
+                                       "engine": voice_engine, "evidence": scene["evidence"],
+                                       "mode": "overlay_in_observed_pause"})
+                break
 
     summary = model.generate(
         "Return {title,description,delivery_review}. Write a Korean YouTube description and Korean "
-        "lecture feedback using the supplied opening, chapter list and measured transcript data. "
-        "Do not score pronunciation, pitch, vocal dynamics or claim external technical verification. "
+        "lecture feedback using the supplied opening, chapter list and measured speech and audio signal data. "
+        "Use pitch and volume only as estimated signal metrics, never score delivery or claim external technical verification. "
         "Clearly state what is unmeasured. Do not add citations.",
-        {"opening": transcript[:10], "chapters": concepts, "segments": reviewed},
+        {"opening": captions[:10], "chapters": concepts, "segments": reviewed, "acoustic": acoustic},
+        1200, object_schema(dict.fromkeys(("title", "description", "delivery_review"), STR)),
     )
     title = checked_text(summary["title"], 100)
     chapters = [{"start": 0, "title": concepts[0]["title"] if concepts and concepts[0]["start"] < 10 else title}]
@@ -235,14 +417,22 @@ def director(model, video, pdf, duration, transcript, pages):
         every = len(highlights) / limit
         highlights = [highlights[int(index * every)] for index in range(limit)]
     plan = {"title": title, "description": checked_text(summary["description"], 3000),
-            "captions": captions, "english_captions": translations, "chapters": chapters,
-            "highlights": highlights,
-            "approved_cuts": unattended_cuts(media.silence_candidates(video, duration), captions, duration)}
+            "captions": captions, "translation_captions": translations, "source_language": language, "chapters": chapters,
+            "highlights": highlights, "scenes": scenes, "narrations": narrations,
+            "approved_cuts": unattended_cuts(silences, captions + narrations, duration)}
     report = {"reviewed_segments": reviewed, "visual_page_matches": visual,
               "delivery_review": checked_text(summary["delivery_review"], 3000), "findings": findings,
               "caption_proposals": suggestions, "source_verified": False,
-              "technical_review_scope": "원본 PDF와 발언의 대조 · 외부 교재나 논문을 통한 검증은 미실행",
-              "unmeasured": ["발음·발성", "목소리 높낮이·강약", "판서 수식 인식", "외부 근거 검증"]}
+              "acoustic": acoustic, "knowledge": {"status": whole_review_status, "concepts": list(labels.values()),
+                  "observations": [item for item in whole.get("observations", [])[:20] if isinstance(item, dict)
+                                   and item.get("category") in {"technical", "explanation", "wording", "transcription"}
+                                   and isinstance(item.get("reason"), str) and len(item["reason"]) <= 600],
+                  "references": [{key: value for key, value in ref.items() if key != "excerpts"} for ref in references],
+                  "external_findings": cross_checks},
+              "technical_review_scope": "원본 PDF·발언 대조 · 전체 흐름 " +
+                  ("검토" if whole_review_status == "completed" else "재검토 필요") + " · 외부 근거 대조 " +
+                  ("후보 생성" if excerpts and whole_review_status == "completed" else "미완료"),
+              "unmeasured": ["발음·발성", "판서 수식 인식"]}
     return plan, report
 
 
@@ -264,8 +454,10 @@ def source_digest(model, pages):
         result = model.generate(
             "Analyze these ordered source sections. Return {digest} with definitions, causal links, "
             "exact formulas, and a reusable example if one exists. Include source page/section numbers "
-            "within the digest; do not fill missing facts with guesses.",
-            {"sections": {i + 1: text for i, text in enumerate(pages[start:start + 6], start)}},
+            "within the digest. If a definition, assumption or worked example is missing, omit it. "
+            "Never create an example or invent a number, reward, model size, or termination condition.",
+            {"sections": {i + 1: text[:2600] for i, text in enumerate(pages[start:start + 6], start)}},
+            1800, DIGEST_SCHEMA,
         )
         chunks.append(checked_text(result["digest"], 4500))
     while len(chunks) > 3:
@@ -274,68 +466,102 @@ def source_digest(model, pages):
             result = model.generate(
                 "Return {digest}, consolidating ordered lecture digests while preserving exact "
                 "equations, prerequisites, source locators and one reusable example.",
-                {"digests": chunks[start:start + 4]},
+                {"digests": chunks[start:start + 4]}, 1800, DIGEST_SCHEMA,
             )
             groups.append(checked_text(result["digest"], 4500))
         chunks = groups
     return chunks
 
 
-def verify_deck(model, deck, source):
-    return model.generate(
-        "Independently compare the proposed English slides to the digests. Review each equation, "
-        "assumptions, use of examples and unsupported claims. Return {issues:[specific corrections]}. "
-        "An empty array asserts only consistency with the supplied digests.",
-        {"slides": deck, "digests": source}, 2000,
+def make_deck(model, sources, digests, fix=""):
+    outline = model.generate(
+        "Plan an English engineering lecture deck. Return {title, outline:[{title,goal,source_sections:[number]}]}. "
+        "Use one clear idea per slide, from assumptions and definitions to derivations and worked examples. "
+        "Reuse a running example. Choose a length suited to the source, between 2 and 64 slides. "
+        "For a 32-page structured source, preserve its narrative and granularity unless parts repeat. "
+        "Index source sections from 1. The outline is a plan only; include no formulas or body text.",
+        {"sections": [{"id": i + 1, "opening": page[:190]} for i, page in enumerate(sources)],
+         "digests": digests[:3], "revision_request": fix}, 5400,
+        object_schema({"title": STR, "outline": array_schema(object_schema({"title": STR, "goal": STR,
+                                                                            "source_sections": array_schema(INT)}))}),
     )
-
-
-def build_deck(model, digests, output):
-    instruction = (
-        "Build an English engineering lecture deck based on this material. Return "
-        "{profile:'personal-lecture',title,slides:[{title,message,body:[...],math:[...]}]}. "
-        "Use a dark title slide then a sequence from intuition and definitions to derivation and "
-        "worked application. Revisit a consistent source example when supported. One takeaway per slide. "
-        "Titles <=90 characters, messages <=115, no more than 2 short body phrases and 1 display "
-        "equation per slide. Optionally include diagram with 2–4 labels of at most 36 characters only for a true concept sequence. Escape LaTeX for JSON, omit all markdown fences and outside citations. "
-        "No speaker notes. Choose the slide count to suit the source, typically 4–18, at most 22."
-    )
-    last_error = ""
-    for attempt in range(2):
-        deck = model.generate(instruction, {"digests": digests, "fix": last_error}, 6400)
-        if not isinstance(deck.get("slides"), list) or not 2 <= len(deck["slides"]) <= 22:
-            last_error = "Generate 2–22 slides."
-            continue
-        for slide in deck["slides"]:
+    items = outline.get("outline")
+    if not isinstance(items, list) or not 2 <= len(items) <= 64:
+        raise ValueError("AI가 제안한 강의자료 목차가 지원 범위를 벗어났습니다.")
+    slides = []
+    for offset in range(0, len(items), 5):
+        batch = items[offset:offset + 5]
+        selectors = {n for item in batch for n in item.get("source_sections", []) if type(n) is int and 1 <= n <= len(sources)}
+        if not selectors:
+            raise ValueError("강의자료 목차에 유효한 원본 참조가 없습니다.")
+        evidence = {n: sources[n - 1][:1600] for n in sorted(selectors)[:12]}
+        result = model.generate(
+            "Write exactly one English slide per requested outline item. Return {slides:[{title,message,layout,body:[...],math:[...]}]}. "
+            "layout is single, split, derivation or comparison. Prefer 1 main message, then up to 5 short lines or 6 LaTeX steps as appropriate. "
+            "Use chart {xLabel,yLabel,points:[[x,y],...]} only for supplied numerical values or a directly computable illustration; "
+            "use table [[header,...],[value,...],...] for comparison and diagram [label,...] for sequential concepts. "
+            "Cite supplied original section identifiers in the text where useful. Keep the source's definitions and units. "
+            "Do not reproduce a claim flagged as unresolved in the knowledge context. No arbitrary HTML or URLs.",
+            {"outline": batch, "sections": evidence, "knowledge": str(digests[-1])[:2300],
+             "revision_request": fix},
+            5600, object_schema({"slides": array_schema(SLIDE_SCHEMA)}),
+        )
+        generated = result.get("slides")
+        if not isinstance(generated, list) or len(generated) != len(batch) or not all(isinstance(item, dict) for item in generated):
+            raise ValueError("일부 강의자료 페이지가 생성되지 않았습니다.")
+        for slide in generated:
             slide.pop("source", None)
-        review = verify_deck(model, deck, digests)
-        issues = review.get("issues")
-        if not isinstance(issues, list) or not all(isinstance(issue, str) for issue in issues):
-            raise ValueError("PDF 기술 검수 응답이 올바르지 않습니다.")
-        if issues:
-            last_error = "\n".join(issues[:10])[:3000]
-            continue
-        deck_path = output / "slides.json"
-        atomic_json(deck_path, deck)
+        review = model.generate(
+            "Compare each slide directly against the source sections and intended outline. Evaluate formulas, logical order, "
+            "numerical points, units, assumptions and visual labels. Return {issues:[specific corrections]}. "
+            "Omit an issue only if the supplied evidence supports the slide. A slide may state its assumptions as an illustration.",
+            {"slides": generated, "sections": evidence, "outline": batch}, 1700, ISSUES_SCHEMA,
+        )
+        if review.get("issues") != []:
+            raise ValueError("원본 대조 검수: " + json.dumps(review.get("issues"), ensure_ascii=False)[:1700])
+        slides.extend(generated)
+    return {"profile": "personal-lecture", "title": checked_text(outline["title"], 90), "slides": slides}
+
+
+def build_deck(model, digests, output, sources=None):
+    sources = sources or digests
+    last_error = ""
+    for _ in range(2):
         try:
-            media.run("node", str(SCRIPT / "print.mjs"), str(deck_path), str(output / "lecture.pdf"), timeout=180)
+            deck = make_deck(model, sources, digests, last_error)
+            deck_path = output / "slides.json"
+            atomic_json(deck_path, deck)
+            media.run("node", str(SCRIPT / "print.mjs"), str(deck_path), str(output / "lecture.pdf"), timeout=240)
             atomic_json(output / "pdf-review.json", {"pages": len(deck["slides"]),
-                        "consistency": "제공 자료의 요약과 수식 대조", "external_validation": False,
+                        "consistency": "제시된 원본 섹션과 수식 모델 대조", "external_validation": False,
                         "layout_verified": True})
             return
+        except ValueError as error:
+            last_error = str(error)[:1700]
         except subprocess.CalledProcessError as error:
-            last_error = (error.stderr or "Slide render failed; shorten text and check LaTeX.")[:1800]
-    raise ValueError("자료 대조 또는 렌더링 검사에 통과한 강의 PDF를 만들지 못했습니다.")
+            last_error = (error.stderr or "Slide render failed; check layout and KaTeX.")[:1700]
+    raise ValueError("자료 대조 또는 렌더링 검사에 통과한 강의 PDF를 만들지 못했습니다. " + last_error)
 
 
 def build_blog(model, digests, output):
+    repo = SCRIPT.parents[1]
+    writing_style = (repo / "WRITING_STYLE.md").read_text(encoding="utf-8")
+    examples = {}
+    for name, section in (("01-linear-regression", "## 정의"), ("02-logistic-regression", "## 들어가며")):
+        path = repo / "src/content/posts/ai/machine-learning" / (name + ".md")
+        examples[name] = path.read_text(encoding="utf-8").split(section, 1)[-1][:620]
+    available_series = sorted(path.relative_to(repo / "src/content/series").with_suffix("").as_posix()
+                              for path in (repo / "src/content/series").rglob("*.md"))
     draft = model.generate(
         "Write a complete Korean university engineering article in Markdown, using English technical "
         "terms, prerequisites, a derivation with assumptions, intuition, and a worked example drawn "
-        "from the source. Match the pedagogical approach of a technical textbook. Return {title,body}. "
+        "from the source. Follow the provided writing rules and learn from the progression of the examples without copying their text. "
+        "Return {title,body,series}; select series only from the supplied list or null if none fits. "
         "Use ## headings and KaTeX dollar delimiters. Do not output raw HTML, executable MDX, or invent "
         "external references. Cite relevant original page/section numbers.",
-        {"digests": digests}, 7800,
+        {"digests": digests, "writing_rules": writing_style, "intro_examples": examples,
+         "current_series": available_series}, 7800,
+        object_schema({"title": STR, "body": STR, "series": {"type": ["string", "null"]}}),
     )
     title = checked_text(draft["title"], 100).replace("\n", " ")
     body = checked_text(draft["body"], 24000)
@@ -344,14 +570,21 @@ def build_blog(model, digests, output):
     review = model.generate(
         "Review the article against the source digests for incorrect equations, unsupported claims, "
         "and wrong source locators. Return {issues:[strings]}.",
-        {"digests": digests, "article": body}, 2000,
+        {"digests": digests, "article": body}, 2000, ISSUES_SCHEMA,
     )
     if review.get("issues") != []:
         raise ValueError("자료 대조에서 오류 후보가 발견되었습니다. 블로그 초안을 발행하지 않았습니다.")
+    series = draft.get("series")
+    publish_metadata = "\nseries: " + json.dumps(series) if series in available_series else ""
+    date = datetime.now(timezone(timedelta(hours=9))).date().isoformat()
     (output / "blog-draft.md").write_text(
-        "---\ntitle: " + json.dumps(title, ensure_ascii=False) + "\ndraft: true\n---\n\n" + body + "\n",
-        encoding="utf-8",
+        "---\ntitle: " + json.dumps(title, ensure_ascii=False) + "\ndate: " + date +
+        publish_metadata + "\ndraft: true\n---\n\n" + body + "\n", encoding="utf-8",
     )
+    atomic_json(output / "blog-status.json", {"status": "publish_review_pending",
+                "series": series if series in available_series else None,
+                "title": title, "reviews": {"source_consistency": "model_checked",
+                "technical_external": "pending", "rights": "pending", "privacy": "pending", "build": "pending"}})
 
 
 def atomic_json(path, value):
@@ -378,7 +611,8 @@ def process_job(root, configuration, progress):
     if status["kind"] == "pdf":
         if not (result / "pdf-review.json").exists():
             progress("pdf")
-            build_deck(model, source_digest(model, input_sources(root / "source")), result)
+            pages = input_sources(root / "source")
+            build_deck(model, source_digest(model, pages), result, pages)
         return
     if status["kind"] == "blog":
         if not (result / "blog-draft.md").exists():
@@ -404,7 +638,7 @@ def process_job(root, configuration, progress):
     plan_path = result / "edit-plan.json"
     if not plan_path.exists():
         progress("analyzing")
-        plan, report = director(model, video, pdf, duration, transcript, pages)
+        plan, report = director(model, video, pdf, duration, transcript, pages, status.get("language", "ko"))
         atomic_json(result / "analysis.json", report)
         atomic_json(plan_path, plan)
     export = result / "video"
@@ -417,7 +651,7 @@ def process_job(root, configuration, progress):
         staging.rename(export)
     # A finished video is independently available if either optional derivative fails.
     progress("pdf")
-    digest_path = result / "source-digests.json"
+    digest_path = result / "source-digests-v2.json"
     if digest_path.exists():
         digest = json.loads(digest_path.read_text(encoding="utf-8"))
     else:
@@ -428,8 +662,12 @@ def process_job(root, configuration, progress):
                           " ".join(f"[{row['start']:.1f}s] {row['text']}" for row in lines))
         digest = source_digest(model, blocks)
         atomic_json(digest_path, digest)
+    analysis = json.loads((result / "analysis.json").read_text(encoding="utf-8"))
+    review_context = json.dumps({"knowledge": analysis.get("knowledge", {}),
+                                 "findings_requiring_review": analysis.get("findings", [])[:15]}, ensure_ascii=False)[:4200]
+    digest = [*digest, "Review findings mark uncertain claims. Do not present unresolved audio/PDF conflicts as fact. " + review_context]
     if not (result / "pdf-review.json").exists():
-        build_deck(model, digest, result)
+        build_deck(model, digest, result, pages)
     progress("blog")
     if not (result / "blog-draft.md").exists():
         build_blog(model, digest, result)

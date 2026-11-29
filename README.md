@@ -202,3 +202,7 @@ python3 scripts/lecture/technical.py supplement review.json slides.pdf supplemen
 - 기술 검증의 현재 범위는 제공 자료와 발언의 대조입니다. 중요한 문구 변경은 검토 제안으로 남깁니다. 기술 검수 범위와 측정하지 못한 항목은 보고서에 표시합니다.
 - PDF·Markdown·텍스트를 별도로 등록해 강의 PDF 또는 교재형 초안을 제작할 수 있습니다. 생성된 글은 비공개 초안이며 공개 발행 심사를 마친 글에 기존 예약 발행 규칙을 적용합니다.
 - 첫 실행에서 정해지는 작업 폴더는 Windows의 `%LOCALAPPDATA%\TW-Lecture-Studio`, 기타 운영체제의 `~/TW-Lecture-Studio`입니다. 앱 실행에 문제가 있으면 `--data`로 별도 작업 폴더를 지정할 수 있습니다. 중단 후 다시 켜면 처리 중이던 작업을 저장된 단계부터 재개합니다.
+
+Lecture Studio 화면의 실행 환경 상태에서 Python, FFmpeg, Poppler, Chromium 및 로컬 모델의 준비 상태를 확인할 수 있습니다. Windows에서 처음 한 번 Studio를 시작한 후 `Enable-Studio-Startup.cmd`를 실행하면 사용자 로그인 시 숨김 상태로 시작하고, 이미 연결한 브라우저에서는 블로그 푸터의 Studio 링크로 열 수 있습니다. Windows 설정의 시작 앱 관리 또는 사용자 시작 폴더에서 이 동작을 되돌릴 수 있습니다.
+
+강의 분석 결과는 전사 교정, PDF와 발언의 차이, 독립 출처 대조 후보, 전체 구조, 음향 측정을 나눠 표시합니다. 지원하는 수치 장면은 2차계 응답, 그리드 가치 반복, 경사 하강법, 평면 2링크, 선형 좌표 변환입니다. 음성 보충은 원래 음성이 비어 있는 관측 구간의 길이 안에 맞을 때 렌더링합니다. 영문 음성은 FFmpeg의 Flite 필터를, 한국어 음성은 Windows에 설치된 System.Speech 호환 한국어 음성을 사용합니다.

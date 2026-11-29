@@ -12,12 +12,14 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import threading
 from urllib.parse import urlsplit
 import uuid
 import webbrowser
 
 from studio_pipeline import ModelUnavailable, atomic_json, process_job
+from studio_health import preflight
 
 
 STATIC = Path(__file__).with_name("studio")
@@ -37,6 +39,7 @@ RESULTS = {
     "lecture.pdf": "results/lecture.pdf",
     "pdf-review": "results/pdf-review.json",
     "blog.md": "results/blog-draft.md",
+    "blog-status": "results/blog-status.json",
 }
 
 
@@ -174,7 +177,7 @@ class StudioRequest(BaseHTTPRequestHandler):
                 self.respond(401, {"error": "Studio 실행 창에서 작업실을 다시 열어 주세요."})
                 return
             self.send_response(204)
-            self.send_header("Set-Cookie", "studio=" + self.server.token + "; HttpOnly; SameSite=Strict; Path=/")
+            self.send_header("Set-Cookie", "studio=" + self.server.token + "; HttpOnly; SameSite=Strict; Path=/; Max-Age=15552000")
             self.end_headers()
             return
         if not compare_digest(token.encode(), self.server.token.encode()):
@@ -210,6 +213,9 @@ class StudioRequest(BaseHTTPRequestHandler):
     def api(self, method, path):
         queue = self.server.queue
         parts = path.strip("/").split("/")
+        if path == "/api/health" and method == "GET":
+            self.respond(200, preflight(queue.configuration()))
+            return
         if path == "/api/settings":
             if method == "GET":
                 self.respond(200, queue.configuration())
@@ -319,21 +325,58 @@ class StudioRequest(BaseHTTPRequestHandler):
                 remaining -= len(block)
 
 
+def owner_token(directory):
+    path = directory / "session-key"
+    try:
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        token = path.read_text(encoding="ascii")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+            raise ValueError("Studio의 로컬 세션 키 형식이 올바르지 않습니다.")
+        return token
+    token = secrets.token_urlsafe(32)
+    with os.fdopen(descriptor, "w", encoding="ascii") as stream:
+        stream.write(token)
+    return token
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=Path(os.environ.get("LOCALAPPDATA", Path.home())) / "TW-Lecture-Studio")
     parser.add_argument("--port", type=int, default=8788)
     parser.add_argument("--no-open", action="store_true")
+    parser.add_argument("--background", action="store_true")
+    parser.add_argument("--install-startup", action="store_true")
+    parser.add_argument("--open-existing", action="store_true")
     args = parser.parse_args()
     queue = Queue(args.data.resolve())
-    token = secrets.token_urlsafe(32)
+    token = owner_token(queue.root)
+    if args.install_startup:
+        if os.name != "nt":
+            raise ValueError("Windows에서만 로그인 시 자동 시작을 설정할 수 있습니다.")
+        startup = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup"
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        if not pythonw.is_file():
+            raise ValueError("현재 Python 경로에서 pythonw.exe를 찾을 수 없습니다.")
+        arguments = subprocess.list2cmdline([str(pythonw), str(Path(__file__).resolve()), "--background",
+                                            "--data", str(queue.root), "--port", str(args.port)])
+        # Double VBS quotes and invoke the exact, owner-installed executable.
+        shortcut = 'CreateObject("WScript.Shell").Run "' + arguments.replace('"', '""') + '", 0, False'
+        startup.mkdir(parents=True, exist_ok=True)
+        (startup / "TW-Lecture-Studio.vbs").write_bytes(("\ufeff" + shortcut + "\r\n").encode("utf-16-le"))
+    if args.open_existing:
+        webbrowser.open(f"http://127.0.0.1:{args.port}/#" + token)
+        return
     with Server(("127.0.0.1", args.port), queue, token) as server:
         # The port is fixed for the desktop launch shortcut and prevents parallel workers by default.
         worker = threading.Thread(target=queue.worker, daemon=True, name="lecture-queue")
         worker.start()
         url = server.origin + "/#" + token
-        print("Studio is running on " + server.origin, flush=True)
-        if args.no_open:
+        if not args.background:
+            print("Studio is running on " + server.origin, flush=True)
+        if args.background:
+            pass
+        elif args.no_open:
             print("Open this one-time Studio session in your browser: " + url, flush=True)
         else:
             webbrowser.open(url)

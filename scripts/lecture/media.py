@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
+from scenes import render_scene, scene_frame, scene_spec
+from narration import speech_file
 
 
 CHECKS = {
@@ -63,11 +65,39 @@ def segment_rows(rows, duration):
 
 def transcribe(video, model_name, glossary, language="ko"):
     from faster_whisper import WhisperModel
+    import numpy as np
+
+    pcm = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(video), "-vn",
+                          "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
+                         check=True, capture_output=True, timeout=300).stdout
+    audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
     model = WhisperModel(model_name, device="cpu", compute_type="int8", local_files_only=True)
-    segments, _ = model.transcribe(str(video), language=language, word_timestamps=True,
+    segments, _ = model.transcribe(audio, language=language, word_timestamps=True,
                                    initial_prompt=glossary[:1000] or None)
-    return [{"start": segment.start, "end": segment.end, "text": segment.text}
-            for segment in segments if segment.text.strip()]
+    duration = len(audio) / 16000
+    rows = []
+    position = 0.0
+    for segment in segments:
+        words = segment.words or []
+        groups = []
+        if words:
+            group = []
+            for word in words:
+                group.append(word)
+                text = "".join(item.word for item in group)
+                if word.word.rstrip().endswith((".", "!", "?", "。")) or word.end - group[0].start >= 4.4 or len(text) >= 75:
+                    groups.append((group[0].start, group[-1].end, text))
+                    group = []
+            if group:
+                groups.append((group[0].start, group[-1].end, "".join(item.word for item in group)))
+        else:
+            groups.append((segment.start, segment.end, segment.text))
+        for raw_start, raw_end, text in groups:
+            start, end = round(max(position, raw_start), 4), round(min(duration, raw_end), 4)
+            if text.strip() and end - start >= .05:
+                rows.append({"start": start, "end": end, "text": text.strip()})
+                position = end
+    return rows
 
 
 def matching_pages(text, pages):
@@ -148,6 +178,33 @@ def srt(rows):
                      for index, row in enumerate(rows, 1))
 
 
+def readable_captions(row, width=34):
+    # Preserve technical identifiers when they fit. Break infrequent oversized tokens at width.
+    words = re.findall(r"\S+", row["text"].replace("<", "＜").replace(">", "＞"))
+    lines = []
+    line = ""
+    for word in words:
+        while len(word) > width:
+            if line:
+                lines.append(line)
+                line = ""
+            lines.append(word[:width])
+            word = word[width:]
+        if line and len(line) + len(word) + 1 > width:
+            lines.append(line)
+            line = ""
+        line = (line + " " + word).strip()
+    if line:
+        lines.append(line)
+    if not lines:
+        return []
+    combined = ["\n".join(lines[index:index + 2]) for index in range(0, len(lines), 2)]
+    interval = (row["end"] - row["start"]) / len(combined)
+    return [{**row, "start": row["start"] + index * interval,
+             "end": row["start"] + (index + 1) * interval, "text": text}
+            for index, text in enumerate(combined)]
+
+
 def keep_intervals(cuts, duration):
     kept = []
     cursor = 0
@@ -172,7 +229,11 @@ def align(rows, kept):
         for row in rows:
             left, right = max(start, row["start"]), min(end, row["end"])
             if right - left >= .08:
-                shifted.append({**row, "start": offset + left - start, "end": offset + right - start})
+                result = {**row, "start": offset + left - start, "end": offset + right - start}
+                if "scene" in row:
+                    size = row["end"] - row["start"]
+                    result.update(start_fraction=(left - row["start"]) / size, end_fraction=(right - row["start"]) / size)
+                shifted.append(result)
         offset += end - start
     return shifted
 
@@ -188,8 +249,14 @@ def render(args):
             raise ValueError("A chapter needs a valid source timestamp and a title.")
         chapters.append({"start": start, "end": min(start + .1, duration), "text": title})
     caption_sets = []
-    for field, name, lang in (("captions", "Korean.srt", "kor"), ("english_captions", "English.srt", "eng")):
+    if plan.get("source_language") == "en":
+        tracks = (("captions", "English.srt", "eng"), ("translation_captions", "Korean.srt", "kor"))
+    else:
+        translation = "translation_captions" if "translation_captions" in plan else "english_captions"
+        tracks = (("captions", "Korean.srt", "kor"), (translation, "English.srt", "eng"))
+    for field, name, lang in tracks:
         rows = align(segment_rows(plan.get(field, []), duration), kept)
+        rows = [part for row in rows for part in readable_captions(row)]
         if rows:
             caption_sets.append((name, lang, rows))
     args.out.mkdir(parents=True, exist_ok=False)
@@ -217,7 +284,25 @@ def render(args):
                 raise ValueError("잘못된 개념 순서입니다.")
             checked["nodes"] = nodes
     highlights = align(clean_highlights, kept)
-    if highlights:
+    raw_scenes = plan.get("scenes", [])
+    if not isinstance(raw_scenes, list) or len(raw_scenes) > 32:
+        raise ValueError("영상 시각화 구간은 최대 32개까지 렌더링할 수 있습니다.")
+    checked_scenes = []
+    for row in raw_scenes:
+        start, end = row["start"], row["end"]
+        if type(start) not in (float, int) or type(end) not in (float, int) or not 0 <= start < end <= duration or not .5 <= end - start <= 16:
+            raise ValueError("시각화 타임스탬프가 올바르지 않습니다.")
+        checked_scenes.append({**row, "scene": scene_spec(row["scene"])})
+    if any(left["end"] > right["start"] for left, right in zip(checked_scenes, checked_scenes[1:])):
+        raise ValueError("시각화 구간이 서로 겹칩니다.")
+    scenes = [row for row in align(checked_scenes, kept) if row["end"] - row["start"] >= .25]
+    raw_narration = plan.get("narrations", [])
+    clean_narration = segment_rows(raw_narration, duration)
+    for raw, row in zip(raw_narration, clean_narration):
+        row["engine"] = raw["engine"]
+    narrations = align(clean_narration, kept)
+    rendered_narration = []
+    if highlights or scenes or narrations:
         from PIL import ImageFont
 
         font_path = getattr(args, "font", None)
@@ -227,11 +312,11 @@ def render(args):
                 Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
             ]
             font_path = next((path for path in candidates if path.is_file()), None)
-        if not font_path:
+        if highlights and not font_path:
             raise ValueError("강조 그래픽을 렌더링할 한국어 글꼴을 설정하세요.")
         if len(highlights) > 120:
             raise ValueError("영상 강조 구간은 최대 120개까지 렌더링할 수 있습니다.")
-        font = ImageFont.truetype(str(font_path), 29)
+        font = ImageFont.truetype(str(font_path), 29) if highlights else None
         probe_stream = json.loads(run(
             "ffprobe", "-v", "error", "-select_streams", "v:0",
             "-show_entries", "stream=width,height", "-of", "json", str(args.video),
@@ -255,14 +340,44 @@ def render(args):
                                  f"enable='gte(t,{start:.4f})*lt(t,{end:.4f})'[{next_video}]")
                     current_video = next_video
                     input_index += 1
-            write_movie(command, chain, current_video, caption_sets, target)
+            for index, row in enumerate(scenes):
+                start, end = row["start"], row["end"]
+                clip = Path(workspace) / f"scene-{index}.mp4"
+                render_scene(row["scene"], clip, end - start, row["start_fraction"], row["end_fraction"])
+                command += ["-i", str(clip)]
+                width = max(96, int(probe_stream["width"] * .53)) // 2 * 2
+                next_video = f"scened{index}"
+                chain.append(f"[{input_index}:v]scale={width}:-2,setpts=PTS-STARTPTS+{start:.6f}/TB[scene{index}]")
+                chain.append(f"[{current_video}][scene{index}]overlay=x=W-w-W/32:y=(H-h)/2:"
+                             f"eof_action=pass:enable='gte(t,{start:.6f})*lt(t,{end:.6f})'[{next_video}]")
+                current_video = next_video
+                input_index += 1
+            current_audio = "outa"
+            for index, row in enumerate(narrations[:24]):
+                wav = Path(workspace) / f"voice-{index}.wav"
+                try:
+                    speech_file(row["text"], wav, row["engine"])
+                    seconds = float(run("ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                        "-of", "csv=p=0", str(wav)).strip())
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    continue
+                if not .15 <= seconds <= row["end"] - row["start"]:
+                    continue
+                command += ["-i", str(wav)]
+                delay = round(row["start"] * 1000)
+                next_audio = f"spoken{index}"
+                chain.append(f"[{input_index}:a]aresample=48000,volume=-5dB,adelay={delay}:all=1[voice{index}]")
+                chain.append(f"[{current_audio}][voice{index}]amix=inputs=2:duration=first:normalize=0[{next_audio}]")
+                current_audio = next_audio
+                rendered_narration.append({"start": row["start"], "end": row["start"] + seconds, "engine": row["engine"]})
+                input_index += 1
+            write_movie(command, chain, current_video, caption_sets, target, current_audio)
     else:
         write_movie(command, chain, current_video, caption_sets, target)
     expected = sum(end - start for start, end in kept)
     if abs(probe(target) - expected) > .25:
         raise ValueError("Export duration does not match the approved plan.")
-    run("ffmpeg", "-hide_banner", "-nostdin", "-n", "-i", str(target), "-frames:v", "1", "-update", "1",
-        str(args.out / "thumbnail.jpg"))
+    make_thumbnail(target, args.out / "thumbnail.jpg", plan.get("title", args.video.stem), scenes)
     chapter_lines = [f"{timestamp(row['start']).split(',')[0]} {row['text']}" for row in align(chapters, kept)]
     (args.out / "youtube-description.txt").write_text(
         f"{plan.get('title', args.video.stem)}\n\n{plan.get('description', '')}\n\n" + "\n".join(chapter_lines) +
@@ -275,7 +390,45 @@ def render(args):
         "duration": probe(target), "expected_seconds": expected, "subtitle_tracks": actual_tracks,
         "rendered_highlights": len(highlights),
         "rendered_diagrams": sum(bool(row.get("nodes")) for row in highlights),
+        "rendered_scenes": [{"kind": row["scene"]["kind"], "start": row["start"], "end": row["end"]} for row in scenes],
+        "rendered_narration": rendered_narration, "requested_narration": len(narrations),
+        "caption_tracks": [{"language": language, "cues": len(rows),
+                            "cues_over_22_characters_per_second": sum(len(row["text"]) / (row["end"] - row["start"]) > 22 for row in rows)}
+                           for _, language, rows in caption_sets],
     })
+
+
+def make_thumbnail(video, output, title, scenes):
+    from PIL import Image, ImageDraw, ImageFont
+
+    if scenes:
+        image = scene_frame(scenes[0]["scene"], .78)
+    else:
+        with TemporaryDirectory() as workspace:
+            still = Path(workspace) / "frame.png"
+            duration = probe(video)
+            run("ffmpeg", "-nostdin", "-v", "error", "-ss", str(min(3, duration / 3)), "-i", str(video),
+                "-frames:v", "1", "-threads", "1", str(still))
+            with Image.open(still) as frame:
+                image = frame.convert("RGB")
+    poster = Image.new("RGB", (1280, 720), "#123039")
+    image.thumbnail((690, 630))
+    poster.paste(image, (1280 - image.width - 34, (720 - image.height) // 2))
+    draw = ImageDraw.Draw(poster)
+    font_path = next((path for path in [Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/malgun.ttf",
+                      Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")] if path.is_file()), None)
+    font = ImageFont.truetype(str(font_path), 51) if font_path else ImageFont.load_default(size=51)
+    draw.rectangle((52, 192, 211, 202), fill="#9ce4bf")
+    lines = [""]
+    for character in title[:95]:
+        if draw.textlength(lines[-1] + character, font=font) > 455:
+            lines.append("")
+        lines[-1] += character
+    if len(lines) > 5:
+        lines = lines[:5]
+        lines[-1] = lines[-1][:-1] + "…"
+    draw.multiline_text((52, 245), "\n".join(lines), fill="#f5faf6", font=font, spacing=11)
+    poster.save(output, quality=91)
 
 
 def highlight_frame(phrase, font):
@@ -314,9 +467,9 @@ def diagram_frame(nodes, active, font):
     return image
 
 
-def write_movie(command, chain, video, caption_sets, target):
+def write_movie(command, chain, video, caption_sets, target, audio="outa"):
     command += ["-filter_complex_threads", "1"]
-    command += ["-map", f"[{video}]", "-map", "[outa]"]
+    command += ["-map", f"[{video}]", "-map", f"[{audio}]"]
     for index, (_, language, _) in enumerate(caption_sets):
         command += ["-map", f"{index + 1}:0", f"-metadata:s:s:{index}", f"language={language}"]
     command += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-c:s", "mov_text",

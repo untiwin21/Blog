@@ -8,10 +8,11 @@ const states = {
   waiting: '설정 필요', failed: '작업 중단', ready: '결과 준비 완료',
 }
 const files = {
-  mp4: '편집 영상 MP4', 'ko.srt': '원어 자막 SRT', 'en.srt': '영어 자막 SRT',
+  mp4: '편집 영상 MP4', 'ko.srt': '한국어 자막 SRT', 'en.srt': '영어 자막 SRT',
   'lecture.pdf': '강의 PDF', 'blog.md': '교재형 블로그 초안', 'thumbnail.jpg': '썸네일',
   'youtube.txt': 'YouTube 제목 · 설명 · 챕터', analysis: '분석 보고서 JSON',
   timeline: '편집 계획 JSON', transcript: '타임스탬프 포함 원본 스크립트',
+  'blog-status': '블로그 공개 심사 상태',
   'export-check': 'MP4 검수 기록', 'pdf-review': 'PDF 검수 기록',
 }
 let active = null
@@ -124,6 +125,8 @@ async function loadTimeline(path, id) {
   const entries = [
     ...plan.approved_cuts.map(row => [row.start, '침묵 제거 · ' + time(row.end)]),
     ...plan.highlights.map(row => [row.start, '화면 강조 · ' + row.text]),
+    ...(plan.narrations ?? []).map(row => [row.start, '보충 음성 예정 · ' + row.text]),
+    ...(plan.scenes ?? []).map(row => [row.start, '공학 시각화 · ' + row.concept + ' · ' + row.reason]),
     ...plan.chapters.map(row => [row.start, '챕터 · ' + row.title]),
   ].sort(([a], [b]) => a - b)
   byId('timeline-events').replaceChildren(...entries.map(([at, label]) => listItem(time(at) + ' · ' + label)))
@@ -134,7 +137,15 @@ async function loadReview(path, id) {
   const report = await request(path + '/analysis')
   if (active !== id) return
   byId('scope').textContent = report.technical_review_scope + ' · 검토 발언 ' + report.reviewed_segments + '개'
-  byId('feedback').textContent = report.delivery_review
+  const pitch = report.acoustic?.pitch_hz_median_estimate
+  const pause = report.acoustic?.silence_seconds
+  byId('feedback').textContent = report.delivery_review + (Number.isFinite(pause)
+    ? ' · 침묵 ' + pause + '초' + (Number.isFinite(pitch) ? ' · 음높이 중앙값 추정 ' + pitch + ' Hz' : '')
+    : '')
+  for (const entry of report.caption_proposals ?? []) {
+    if (!entry.applied) continue
+    byId('feedback').textContent += ' · 교정 ' + time(entry.start) + ' ' + entry.original + ' → ' + entry.proposal
+  }
   const findings = report.findings.map(row => {
     const item = document.createElement('article')
     const heading = document.createElement('h4')
@@ -212,6 +223,19 @@ async function refresh() {
   }
 }
 
+async function inspectEnvironment() {
+  const list = byId('components')
+  list.replaceChildren(listItem('설치 상태를 확인하는 중입니다.'))
+  try {
+    const health = await request('/api/health')
+    list.replaceChildren(...health.checks.map(check => listItem(check.name + ' · ' +
+      (check.status === 'ready' ? '준비됨' : check.help))))
+  } catch (error) {
+    list.replaceChildren(listItem(error.message))
+  }
+}
+byId('check-environment').addEventListener('click', inspectEnvironment)
+
 async function initialize() {
   const token = window.location.hash.slice(1)
   if (token) {
@@ -222,6 +246,7 @@ async function initialize() {
   for (const field of ['model', 'whisper', 'font']) settings.elements[field].value = configuration[field] || ''
   byId('workspace').hidden = false
   await refresh()
+  void inspectEnvironment()
   setInterval(refresh, 2000)
 }
 

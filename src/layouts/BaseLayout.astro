@@ -60,6 +60,7 @@ const canonical = new URL(Astro.url.pathname, Astro.site);
     <footer class="site-footer">
       <div class="container">
         <span>© {new Date().getFullYear()} {SITE.author}</span>
+        <a href={url('/lecture-studio/')}>Studio</a>
         {SITE.links.map((l) => <a href={l.href} target="_blank" rel="noopener">{l.label}</a>)}
       </div>
     </footer>
