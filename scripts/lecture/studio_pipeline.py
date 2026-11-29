@@ -516,7 +516,7 @@ def independent_scene(model, captions, pages, cuts, duration):
         if segment + 1 < len(captions) and captions[segment + 1]["start"] - anchor < .08:
             raise ValueError("No clean boundary for the proposed scene.")
         edit = {"at": anchor, "seconds": seconds, "title": checked_text(row["title"], 90),
-                "scene": scene_spec(row["scene"])}
+                "scene": scene_spec(row["scene"]), "evidence": {"page": page, "quote": quote}}
         media.timeline.build(media.keep_intervals(cuts, duration), [edit])
         return [edit], "planned"
     except (ValueError, ModelUnavailable, KeyError, IndexError, TypeError):
@@ -621,7 +621,7 @@ def build_deck(model, digests, output, sources=None):
             media.run("node", str(SCRIPT / "print.mjs"), str(deck_path), str(output / "lecture.pdf"), timeout=240)
             atomic_json(output / "pdf-review.json", {"pages": len(deck["slides"]),
                         "consistency": "제시된 원본 섹션과 수식 모델 대조", "external_validation": False,
-                        "layout_verified": True})
+                        "layout_verified": True, "visual_review": "pending_manual_review"})
             return
         except ValueError as error:
             last_error = str(error)[:1700]

@@ -9,7 +9,7 @@ def build(kept, inserts):
     edits = []
     seen = set()
     for row in inserts:
-        if not isinstance(row, dict) or set(row) - {"at", "seconds", "scene", "narration", "captions", "title"}:
+        if not isinstance(row, dict) or set(row) - {"at", "seconds", "scene", "narration", "captions", "title", "evidence"}:
             raise ValueError("Invalid standalone scene.")
         at, seconds = row.get("at"), row.get("seconds")
         if (type(at) not in (int, float) or type(seconds) not in (int, float)

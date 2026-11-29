@@ -443,7 +443,8 @@ def render(args):
         raise ValueError("렌더링한 MP4에서 자막 트랙이 누락되었습니다.")
     write_json(args.out / "timeline.json", [
         {**{key: value for key, value in row.items() if key != "edit"},
-         **({"title": row["edit"].get("title"), "visual": row["edit"]["scene"]["kind"]} if "edit" in row else {})}
+         **({"title": row["edit"].get("title"), "visual": row["edit"]["scene"]["kind"],
+             **({"evidence": row["edit"]["evidence"]} if row["edit"].get("evidence") else {})} if "edit" in row else {})}
         for row in timeline_rows
     ])
     write_json(args.out / "render-check.json", {
