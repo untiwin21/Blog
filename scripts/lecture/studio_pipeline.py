@@ -98,7 +98,8 @@ class StudioModel:
         })
         if result.get("done_reason") == "length":
             raise ValueError("모델 출력이 잘렸습니다.")
-        content = json.loads(result["message"]["content"])
+        # Some local decoders return literal line breaks in otherwise valid string values.
+        content = json.loads(result["message"]["content"], strict=False)
         if not isinstance(content, dict):
             raise ValueError("모델 응답이 JSON 객체가 아닙니다.")
         return content
@@ -428,15 +429,23 @@ def director(model, video, pdf, duration, transcript, pages, language="ko"):
                                        "mode": "overlay_in_observed_pause"})
                 break
 
-    summary = model.generate(
-        "Return {title,description,delivery_review}. Write a Korean YouTube description and Korean "
-        "lecture feedback using the supplied opening, chapter list and measured speech and audio signal data. "
-        "Use pitch and volume only as estimated signal metrics, never score delivery or claim external technical verification. "
-        "Clearly state what is unmeasured. Do not add citations.",
-        {"opening": captions[:10], "chapters": concepts, "segments": reviewed, "acoustic": acoustic},
-        1200, object_schema(dict.fromkeys(("title", "description", "delivery_review"), STR)),
-    )
-    title = checked_text(summary["title"], 100)
+    summary_status = "completed"
+    try:
+        summary = model.generate(
+            "Return {title,description,delivery_review} in Korean. Keep title under 80 characters, "
+            "description and feedback to one brief sentence each. Use only the supplied measured data. "
+            "Never score pronunciation or assert technical verification.",
+            {"opening": captions[:5], "chapters": concepts, "acoustic": acoustic},
+            360, object_schema(dict.fromkeys(("title", "description", "delivery_review"), STR)),
+        )
+        title = checked_text(summary["title"], 100)
+        description = checked_text(summary["description"], 3000)
+        feedback = checked_text(summary["delivery_review"], 3000)
+    except (ValueError, ModelUnavailable, KeyError, TypeError):
+        title = concepts[0]["title"] if concepts else "강의 편집본"
+        description = ""
+        feedback = "모델 요약을 확인하지 못했습니다. 측정값과 발언 대조 결과를 표시합니다."
+        summary_status = "needs_review"
     chapters = [{"start": 0, "title": concepts[0]["title"] if concepts and concepts[0]["start"] < 10 else title}]
     chapters.extend(chapter for chapter in concepts if chapter["start"] >= 10 and duration - chapter["start"] >= 10)
     highlights = [overlay for overlay in overlays if overlay["end"] - overlay["start"] >= .4]
@@ -444,12 +453,12 @@ def director(model, video, pdf, duration, transcript, pages, language="ko"):
     if len(highlights) > limit:
         every = len(highlights) / limit
         highlights = [highlights[int(index * every)] for index in range(limit)]
-    plan = {"title": title, "description": checked_text(summary["description"], 3000),
+    plan = {"title": title, "description": description,
             "captions": captions, "translation_captions": translations, "source_language": language, "chapters": chapters,
             "highlights": highlights, "scenes": scenes, "narrations": narrations,
             "approved_cuts": unattended_cuts(silences, captions + narrations, duration)}
     report = {"reviewed_segments": reviewed, "visual_page_matches": visual,
-              "delivery_review": checked_text(summary["delivery_review"], 3000), "findings": findings,
+              "delivery_review": feedback, "summary_status": summary_status, "findings": findings,
               "caption_proposals": suggestions, "source_verified": False,
               "acoustic": acoustic, "knowledge": {"status": whole_review_status, "concepts": list(labels.values()),
                   "observations": [item for item in whole.get("observations", [])[:20] if isinstance(item, dict)
