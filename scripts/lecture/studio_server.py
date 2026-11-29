@@ -30,6 +30,7 @@ RESULTS = {
     "analysis": "results/analysis.json",
     "timeline": "results/edit-plan.json",
     "transcript": "results/transcript.json",
+    "final-timeline": "results/video/timeline.json",
     "export-check": "results/video/render-check.json",
     "mp4": "results/video/lecture.mp4",
     "ko.srt": "results/video/Korean.srt",

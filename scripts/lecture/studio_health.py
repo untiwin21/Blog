@@ -21,6 +21,8 @@ def preflight(settings):
     add("Pillow", importlib.util.find_spec("PIL") is not None, "현재 Python 환경에 Pillow를 설치하세요.", scope="lecture")
     add("faster-whisper", importlib.util.find_spec("faster_whisper") is not None,
         "현재 Python 환경에 faster-whisper를 설치하세요.", scope="lecture")
+    add("Matplotlib MathText", importlib.util.find_spec("matplotlib") is not None,
+        "독립 수식 장면을 사용하려면 현재 Python 환경에 Matplotlib을 설치하세요.", scope="composition")
     whisper = settings.get("whisper", "")
     add("Whisper model", bool(whisper and (Path(whisper) / "model.bin").is_file()),
         "설정에서 model.bin이 들어 있는 faster-whisper 모델 폴더를 지정하세요.", scope="lecture")

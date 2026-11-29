@@ -4,6 +4,8 @@ from math import cos, exp, hypot, isfinite, pi, sin, sqrt
 from pathlib import Path
 import subprocess
 
+import composer
+
 
 TYPES = {"step_response", "value_iteration", "two_link_arm", "gradient_descent", "matrix_transform"}
 WIDTH, HEIGHT = 768, 420
@@ -18,6 +20,8 @@ def number(value, default, minimum, maximum):
 
 
 def scene_spec(raw):
+    if isinstance(raw, dict) and raw.get("kind") == "composition":
+        return composer.validate(raw)
     if not isinstance(raw, dict) or raw.get("kind") not in TYPES:
         raise ValueError("지원하는 공학 장면 유형이 아닙니다.")
     kind = raw["kind"]
@@ -60,14 +64,14 @@ def grid_values(discount, sweeps):
 
 
 def canvas(title, label):
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw
 
     image = Image.new("RGB", (WIDTH, HEIGHT), PAPER)
     draw = ImageDraw.Draw(image)
     draw.rectangle((0, 0, WIDTH, 66), fill=INK)
-    font = ImageFont.load_default(size=23)
+    font = composer.font(23)
     draw.text((29, 34), title, font=font, fill="white", anchor="lm")
-    draw.text((29, 389), label, font=ImageFont.load_default(size=16), fill=INK, anchor="lm")
+    draw.text((29, 389), label, font=composer.font(16), fill=INK, anchor="lm")
     return image, draw, font
 
 
@@ -80,20 +84,26 @@ def plot(draw, trace, xmin, xmax, ymin, ymax, xlabel, ylabel):
         x, y = loc(xmin + (xmax - xmin) * i / 4, ymin + (ymax - ymin) * i / 4)
         draw.line((x, y0, x, y1), fill="#d3e4e1")
         draw.line((x0, y, x1, y), fill="#d3e4e1")
-        draw.text((x, y1 + 10), f"{xmin + (xmax - xmin) * i / 4:.2g}", fill=INK, anchor="mt")
-        draw.text((x0 - 9, y), f"{ymin + (ymax - ymin) * i / 4:.2g}", fill=INK, anchor="rm")
+        draw.text((x, y1 + 10), f"{xmin + (xmax - xmin) * i / 4:.2g}", fill=INK, font=composer.font(14), anchor="mt")
+        draw.text((x0 - 9, y), f"{ymin + (ymax - ymin) * i / 4:.2g}", fill=INK, font=composer.font(14), anchor="rm")
     points = [loc(*point) for point in trace]
     if len(points) > 1:
         draw.line(points, fill=ACCENT, width=4)
     x, y = points[-1]
     draw.ellipse((x - 5, y - 5, x + 5, y + 5), fill=ACCENT)
-    draw.text((x1, y1 + 25), xlabel, fill=INK, anchor="rt")
-    draw.text((x0, y0 - 10), ylabel, fill=INK, anchor="lb")
+    draw.text((x1, y1 + 25), xlabel, fill=INK, font=composer.font(15), anchor="rt")
+    draw.text((x0, y0 - 10), ylabel, fill=INK, font=composer.font(15), anchor="lb")
     return loc
 
 
 def scene_frame(raw, progress):
     s = scene_spec(raw)
+    return _scene_frame(s, progress)
+
+
+def _scene_frame(s, progress):
+    if s["kind"] == "composition":
+        return composer.frame(s, progress)
     progress = min(1, max(0, progress))
     kind = s["kind"]
     if kind == "step_response":
@@ -160,16 +170,17 @@ def scene_frame(raw, progress):
 
 def render_scene(spec, path, seconds, start_fraction=0, end_fraction=1):
     spec = scene_spec(spec)
-    fps = 18
+    fps = 30
+    width, height = (composer.WIDTH, composer.HEIGHT) if spec["kind"] == "composition" else (WIDTH, HEIGHT)
     frames = max(2, round(seconds * fps))
     command = ["ffmpeg", "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-               "-video_size", f"{WIDTH}x{HEIGHT}", "-framerate", str(fps), "-i", "pipe:0",
-               "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", "-y", str(Path(path))]
+               "-video_size", f"{width}x{height}", "-framerate", str(fps), "-i", "pipe:0",
+               "-c:v", "libx264", "-preset", "veryfast", "-threads", "2", "-pix_fmt", "yuv420p", "-y", str(Path(path))]
     with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
         try:
             for index in range(frames):
                 fraction = start_fraction + (end_fraction - start_fraction) * index / (frames - 1)
-                encoder.stdin.write(scene_frame(spec, fraction).tobytes())
+                encoder.stdin.write(_scene_frame(spec, fraction).tobytes())
             encoder.stdin.close()
             if encoder.wait(timeout=90):
                 raise ValueError("공학 시각화 클립 인코딩에 실패했습니다.")

@@ -11,7 +11,7 @@ const files = {
   mp4: '편집 영상 MP4', 'ko.srt': '한국어 자막 SRT', 'en.srt': '영어 자막 SRT',
   'lecture.pdf': '강의 PDF', 'blog.md': '교재형 블로그 초안', 'thumbnail.jpg': '썸네일',
   'youtube.txt': 'YouTube 제목 · 설명 · 챕터', analysis: '분석 보고서 JSON',
-  timeline: '편집 계획 JSON', transcript: '타임스탬프 포함 원본 스크립트',
+  'final-timeline': '최종 영상 타임라인 JSON', timeline: '편집 계획 JSON', transcript: '타임스탬프 포함 원본 스크립트',
   'blog-status': '블로그 공개 심사 상태',
   'export-check': 'MP4 검수 기록', 'pdf-review': 'PDF 검수 기록',
 }
@@ -127,6 +127,7 @@ async function loadTimeline(path, id) {
     ...plan.highlights.map(row => [row.start, '화면 강조 · ' + row.text]),
     ...(plan.narrations ?? []).map(row => [row.start, '보충 음성 예정 · ' + row.text]),
     ...(plan.scenes ?? []).map(row => [row.start, '공학 시각화 · ' + row.concept + ' · ' + row.reason]),
+    ...(plan.inserts ?? []).map(row => [row.at, '독립 설명 장면 · ' + row.title + ' · ' + row.seconds + '초']),
     ...plan.chapters.map(row => [row.start, '챕터 · ' + row.title]),
   ].sort(([a], [b]) => a - b)
   byId('timeline-events').replaceChildren(...entries.map(([at, label]) => listItem(time(at) + ' · ' + label)))
@@ -190,6 +191,11 @@ async function showJob(job) {
   const checks = []
   if (job.files.includes('timeline')) checks.push(loadTimeline(path, job.id))
   if (job.files.includes('analysis')) checks.push(loadReview(path, job.id))
+  if (job.files.includes('export-check')) checks.push(request(path + '/export-check').then(result => {
+    if (active === job.id && result.status === 'partial') {
+      byId('job-status').textContent += ' · 렌더링 일부 실패 (보충 음성 ' + result.failed_narration.length + '개)'
+    }
+  }))
   await Promise.all(checks)
 }
 

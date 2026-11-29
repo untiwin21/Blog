@@ -41,6 +41,15 @@ SCENE = object_schema({"kind": {"enum": ["step_response", "value_iteration", "tw
                                           "gradient_descent", "matrix_transform"]}},
                       dict.fromkeys(("damping", "omega", "discount", "l1", "l2", "q1", "q2",
                                      "start", "rate", "a", "b", "c", "d"), NUM))
+ELEMENT = object_schema({
+    "type": {"enum": ["label", "math", "rect", "line", "arrow", "dot"]},
+    "geometry": array_schema(NUM, 5),
+    "color": {"enum": ["background", "panel", "ink", "muted", "mint", "amber", "line", "blue"]},
+}, {"target": array_schema(NUM, 5), "during": array_schema(NUM, 2), "text": STR, "reveal": NUM})
+COMPOSITION = object_schema({"kind": {"enum": ["composition"]}, "elements": array_schema(ELEMENT, 32)})
+INSERT_SCHEMA = object_schema({"inserts": array_schema(object_schema(
+    {"segment": INT, "page": INT, "quote": STR, "title": STR, "seconds": INT, "scene": COMPOSITION},
+), 1)})
 BATCH_SCHEMA = object_schema({"captions": array_schema(CAPTION), "findings": array_schema(FINDING, 8)}, {
     "chapter": object_schema({"segment": INT, "title": STR}),
     "highlight": object_schema({"segment": INT, "page": INT, "phrase": STR}, {"nodes": array_schema(STR)}),
@@ -457,7 +466,8 @@ def director(model, video, pdf, duration, transcript, pages, language="ko"):
             "captions": captions, "translation_captions": translations, "source_language": language, "chapters": chapters,
             "highlights": highlights, "scenes": scenes, "narrations": narrations,
             "approved_cuts": unattended_cuts(silences, captions + narrations, duration)}
-    report = {"reviewed_segments": reviewed, "visual_page_matches": visual,
+    plan["inserts"], insertion_status = independent_scene(model, captions, pages, plan["approved_cuts"], duration)
+    report = {"independent_scene_status": insertion_status, "reviewed_segments": reviewed, "visual_page_matches": visual,
               "delivery_review": feedback, "summary_status": summary_status, "findings": findings,
               "caption_proposals": suggestions, "source_verified": False,
               "acoustic": acoustic, "knowledge": {"status": whole_review_status, "concepts": list(labels.values()),
@@ -471,6 +481,46 @@ def director(model, video, pdf, duration, transcript, pages, language="ko"):
                   ("후보 생성" if excerpts and whole_review_status == "completed" else "미완료"),
               "unmeasured": ["발음·발성", "판서 수식 인식"]}
     return plan, report
+
+
+def independent_scene(model, captions, pages, cuts, duration):
+    if not captions or not pages or not media.composer_available():
+        return [], "not_available"
+    sampled = captions[:30]
+    try:
+        answer = model.generate(
+            "Return inserts:[] unless a separate visual walkthrough materially helps explain a "
+            "principle that the speech already supports. At most one insertion. Anchor to the end "
+            "of a numbered speech segment. Supply a verbatim PDF quote supporting the explanation. "
+            "Use 6–25 seconds. Design the layout with elements on a 1920x1080 background. "
+            "Label and math geometry [x,y,fontSize]; rect [x,y,width,height]; dot [x,y,radius]; "
+            "line and arrow [x1,y1,x2,y2,width]. Math uses LaTeX MathText without delimiters. "
+            "Use during:[fractionStart,fractionEnd] and optional target geometry and reveal fraction "
+            "for motions. Use large text, meaningful staging, avoid overlap and outline only known math.",
+            {"segments": [{"segment": i, "text": row["text"]} for i, row in enumerate(sampled)],
+             "pages": {i: text[:600] for i, text in enumerate(pages[:8], 1)}}, 1750, INSERT_SCHEMA,
+        )
+        rows = answer["inserts"]
+        if rows == []:
+            return [], "not_needed"
+        if not isinstance(rows, list) or len(rows) != 1:
+            raise ValueError("Expected at most one composition.")
+        row = rows[0]
+        segment, page, seconds = row["segment"], row["page"], row["seconds"]
+        quote = checked_text(row["quote"], 240)
+        if (type(segment) is not int or not 0 <= segment < len(sampled) or type(page) is not int
+                or not 1 <= page <= min(len(pages), 8) or len(quote) < 12 or quote not in pages[page - 1][:600]
+                or type(seconds) is not int or not 6 <= seconds <= 25):
+            raise ValueError("Missing scene timing or source evidence.")
+        anchor = sampled[segment]["end"]
+        if segment + 1 < len(captions) and captions[segment + 1]["start"] - anchor < .08:
+            raise ValueError("No clean boundary for the proposed scene.")
+        edit = {"at": anchor, "seconds": seconds, "title": checked_text(row["title"], 90),
+                "scene": scene_spec(row["scene"])}
+        media.timeline.build(media.keep_intervals(cuts, duration), [edit])
+        return [edit], "planned"
+    except (ValueError, ModelUnavailable, KeyError, IndexError, TypeError):
+        return [], "needs_review"
 
 
 def unattended_cuts(silences, captions, duration):

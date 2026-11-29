@@ -1,6 +1,7 @@
 """Local lecture analysis and review-driven MP4 export."""
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from scenes import render_scene, scene_frame, scene_spec
 from narration import speech_file
+import timeline
 
 
 CHECKS = {
@@ -28,6 +30,11 @@ CHECKS = {
     "dynamics": "높낮이·강약",
     "pdf_alignment": "PDF와 실제 설명 일치",
 }
+
+
+def composer_available():
+    return importlib.util.find_spec("matplotlib") is not None
+
 
 
 def run(*command, timeout=240):
@@ -199,10 +206,15 @@ def readable_captions(row, width=34):
     if not lines:
         return []
     combined = ["\n".join(lines[index:index + 2]) for index in range(0, len(lines), 2)]
-    interval = (row["end"] - row["start"]) / len(combined)
-    return [{**row, "start": row["start"] + index * interval,
-             "end": row["start"] + (index + 1) * interval, "text": text}
-            for index, text in enumerate(combined)]
+    total = sum(map(len, combined))
+    parts = []
+    offset = 0
+    duration = row["end"] - row["start"]
+    for text in combined:
+        start = row["start"] + duration * offset / total
+        offset += len(text)
+        parts.append({**row, "start": start, "end": row["start"] + duration * offset / total, "text": text})
+    return parts
 
 
 def keep_intervals(cuts, duration):
@@ -225,7 +237,10 @@ def keep_intervals(cuts, duration):
 def align(rows, kept):
     shifted = []
     offset = 0
-    for start, end in kept:
+    for interval in kept:
+        start, end = interval[:2]
+        if len(interval) == 3:
+            offset = interval[2]
         for row in rows:
             left, right = max(start, row["start"]), min(end, row["end"])
             if right - left >= .08:
@@ -242,6 +257,9 @@ def render(args):
     duration = probe(args.video)
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
     kept = keep_intervals(plan.get("approved_cuts", []), duration)
+    timeline_rows = timeline.build(kept, plan.get("inserts", []))
+    kept = timeline.positions(timeline_rows)
+    insert_rows = [row for row in timeline_rows if row["mode"] == "insert"]
     chapters = []
     for item in plan.get("chapters", []):
         start, title = float(item["start"]), item["title"].strip()
@@ -256,6 +274,12 @@ def render(args):
         tracks = (("captions", "Korean.srt", "kor"), (translation, "English.srt", "eng"))
     for field, name, lang in tracks:
         rows = align(segment_rows(plan.get(field, []), duration), kept)
+        for insert in insert_rows:
+            cues = insert["edit"].get("captions", {}).get(lang, [])
+            for cue in segment_rows(cues, insert["output_end"] - insert["output_start"]):
+                rows.append({**cue, "start": cue["start"] + insert["output_start"],
+                             "end": cue["end"] + insert["output_start"]})
+        rows.sort(key=lambda row: row["start"])
         rows = [part for row in rows for part in readable_captions(row)]
         if rows:
             caption_sets.append((name, lang, rows))
@@ -266,11 +290,40 @@ def render(args):
         file.write_text(srt(rows), encoding="utf-8")
         command += ["-i", str(file)]
     chain = []
-    for index, (start, end) in enumerate(kept):
-        chain += [f"[0:v:0]trim=start={start}:end={end},setpts=PTS-STARTPTS[v{index}]",
-                  f"[0:a:0]atrim=start={start}:end={end},asetpts=PTS-STARTPTS[a{index}]"]
-    joins = "".join(f"[v{i}][a{i}]" for i in range(len(kept)))
-    chain.append(f"{joins}concat=n={len(kept)}:v=1:a=1[outv][outa]")
+    assets = TemporaryDirectory()
+    for index, item in enumerate(timeline_rows):
+        seconds = item["output_end"] - item["output_start"]
+        video_filter = ("scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                        "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p")
+        if item["mode"] == "source":
+            start, end = item["source_start"], item["source_end"]
+            chain.extend([f"[0:v:0]trim=start={start}:end={end},setpts=PTS-STARTPTS,{video_filter}[v{index}]",
+                          f"[0:a:0]atrim=start={start}:end={end},asetpts=PTS-STARTPTS,"
+                          f"aformat=sample_rates=48000:channel_layouts=stereo[a{index}]"])
+            continue
+        edit = item["edit"]
+        clip = Path(assets.name) / f"insert-{index}.mp4"
+        render_scene(edit["scene"], clip, seconds)
+        video_input = command.count("-i")
+        command.extend(["-i", str(clip)])
+        chain.append(f"[{video_input}:v:0]setpts=PTS-STARTPTS,{video_filter}[v{index}]")
+        speech = edit.get("narration")
+        if speech:
+            voice = Path(assets.name) / f"insert-{index}.wav"
+            speech_file(speech["text"], voice, speech["engine"])
+            actual = float(run("ffprobe", "-v", "error", "-show_entries", "format=duration",
+                               "-of", "csv=p=0", str(voice)).strip())
+            if not .15 <= actual <= seconds:
+                raise ValueError(f"Narration does not fit scene anchored at {item['anchor_source']:g}s.")
+            audio_input = command.count("-i")
+            command.extend(["-i", str(voice)])
+            chain.append(f"[{audio_input}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,"
+                         f"apad=whole_dur={seconds},atrim=duration={seconds}[a{index}]")
+            item["narration_seconds"] = actual
+        else:
+            chain.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={seconds}[a{index}]")
+    joins = "".join(f"[v{i}][a{i}]" for i in range(len(timeline_rows)))
+    chain.append(f"{joins}concat=n={len(timeline_rows)}:v=1:a=1[outv][outa]")
     target = args.out / "lecture.mp4"
     current_video = "outv"
     raw_highlights = plan.get("highlights", [])
@@ -317,12 +370,8 @@ def render(args):
         if len(highlights) > 120:
             raise ValueError("영상 강조 구간은 최대 120개까지 렌더링할 수 있습니다.")
         font = ImageFont.truetype(str(font_path), 29) if highlights else None
-        probe_stream = json.loads(run(
-            "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=width,height", "-of", "json", str(args.video),
-        ))["streams"][0]
         with TemporaryDirectory() as workspace:
-            input_index = 1 + len(caption_sets)
+            input_index = command.count("-i")
             for index, row in enumerate(highlights):
                 nodes = row.get("nodes")
                 steps = len(nodes) if nodes else 1
@@ -331,7 +380,7 @@ def render(args):
                     overlay = Path(workspace) / f"{index}-{step}.png"
                     image.save(overlay)
                     command += ["-i", str(overlay)]
-                    scaled_width = max(48, int(image.width * probe_stream["width"] / 1280))
+                    scaled_width = max(48, int(image.width * 1920 / 1280))
                     next_video = f"overlay{index}_{step}"
                     interval = (row["end"] - row["start"]) / steps
                     start, end = row["start"] + interval * step, row["start"] + interval * (step + 1)
@@ -345,10 +394,11 @@ def render(args):
                 clip = Path(workspace) / f"scene-{index}.mp4"
                 render_scene(row["scene"], clip, end - start, row["start_fraction"], row["end_fraction"])
                 command += ["-i", str(clip)]
-                width = max(96, int(probe_stream["width"] * .53)) // 2 * 2
+                width = max(96, int(1920 * .53)) // 2 * 2
                 next_video = f"scened{index}"
-                chain.append(f"[{input_index}:v]scale={width}:-2,setpts=PTS-STARTPTS+{start:.6f}/TB[scene{index}]")
-                chain.append(f"[{current_video}][scene{index}]overlay=x=W-w-W/32:y=(H-h)/2:"
+                chain.append(f"[{input_index}:v]scale={width if row.get('mode') != 'fullscreen' else 1920}:-2,setpts=PTS-STARTPTS+{start:.6f}/TB[scene{index}]")
+                position = "x=0:y=0" if row.get("mode") == "fullscreen" else "x=W-w-W/32:y=(H-h)/2"
+                chain.append(f"[{current_video}][scene{index}]overlay={position}:"
                              f"eof_action=pass:enable='gte(t,{start:.6f})*lt(t,{end:.6f})'[{next_video}]")
                 current_video = next_video
                 input_index += 1
@@ -374,11 +424,16 @@ def render(args):
             write_movie(command, chain, current_video, caption_sets, target, current_audio)
     else:
         write_movie(command, chain, current_video, caption_sets, target)
-    expected = sum(end - start for start, end in kept)
+    assets.cleanup()
+    expected = timeline_rows[-1]["output_end"]
     if abs(probe(target) - expected) > .25:
         raise ValueError("Export duration does not match the approved plan.")
     make_thumbnail(target, args.out / "thumbnail.jpg", plan.get("title", args.video.stem), scenes)
-    chapter_lines = [f"{timestamp(row['start']).split(',')[0]} {row['text']}" for row in align(chapters, kept)]
+    output_chapters = align(chapters, kept)
+    output_chapters.extend({"start": row["output_start"], "text": row["edit"]["title"]}
+                           for row in insert_rows if row["edit"].get("title"))
+    chapter_lines = [f"{timestamp(row['start']).split(',')[0]} {row['text']}"
+                     for row in sorted(output_chapters, key=lambda row: row["start"])]
     (args.out / "youtube-description.txt").write_text(
         f"{plan.get('title', args.video.stem)}\n\n{plan.get('description', '')}\n\n" + "\n".join(chapter_lines) +
         "\n\n공개 설정: 일부 공개 (수동 업로드)\n", encoding="utf-8")
@@ -386,12 +441,22 @@ def render(args):
     actual_tracks = sum(stream["codec_type"] == "subtitle" for stream in streams)
     if actual_tracks != len(caption_sets):
         raise ValueError("렌더링한 MP4에서 자막 트랙이 누락되었습니다.")
+    write_json(args.out / "timeline.json", [
+        {**{key: value for key, value in row.items() if key != "edit"},
+         **({"title": row["edit"].get("title"), "visual": row["edit"]["scene"]["kind"]} if "edit" in row else {})}
+        for row in timeline_rows
+    ])
     write_json(args.out / "render-check.json", {
+        "status": "complete" if len(rendered_narration) == len(narrations) else "partial",
+        "independent_scenes": len(insert_rows),
+        "independent_narrations": sum("narration_seconds" in row for row in insert_rows),
         "duration": probe(target), "expected_seconds": expected, "subtitle_tracks": actual_tracks,
         "rendered_highlights": len(highlights),
         "rendered_diagrams": sum(bool(row.get("nodes")) for row in highlights),
         "rendered_scenes": [{"kind": row["scene"]["kind"], "start": row["start"], "end": row["end"]} for row in scenes],
         "rendered_narration": rendered_narration, "requested_narration": len(narrations),
+        "failed_narration": [row["start"] for row in narrations
+                             if not any(item["start"] == row["start"] for item in rendered_narration)],
         "caption_tracks": [{"language": language, "cues": len(rows),
                             "cues_over_22_characters_per_second": sum(len(row["text"]) / (row["end"] - row["start"]) > 22 for row in rows)}
                            for _, language, rows in caption_sets],
@@ -472,7 +537,7 @@ def write_movie(command, chain, video, caption_sets, target, audio="outa"):
     command += ["-map", f"[{video}]", "-map", f"[{audio}]"]
     for index, (_, language, _) in enumerate(caption_sets):
         command += ["-map", f"{index + 1}:0", f"-metadata:s:s:{index}", f"language={language}"]
-    command += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-c:s", "mov_text",
+    command += ["-c:v", "libx264", "-preset", "veryfast", "-threads", "2", "-pix_fmt", "yuv420p", "-c:a", "aac", "-c:s", "mov_text",
                 "-map_metadata", "-1", "-movflags", "+faststart", str(target)]
     with TemporaryDirectory() as workspace:
         filters = Path(workspace) / "filters.txt"

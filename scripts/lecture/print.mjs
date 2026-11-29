@@ -55,7 +55,7 @@ function chartMarkup({ points, xLabel, yLabel }) {
   return `<svg class="chart" viewBox="0 0 470 224" role="img" aria-label="${escape(yLabel)} by ${escape(xLabel)}">
     <path d="M52 26V180H432" fill="none" stroke="currentColor" />
     <polyline points="${trace}" fill="none" stroke="#08786f" stroke-width="3" />
-    <g font-size="11" fill="currentColor">
+    <g font-size="13" fill="currentColor">
       <text x="50" y="21">${escape(yLabel)}</text>
       <text x="49" y="29" text-anchor="end">${number(ymax)}</text>
       <text x="49" y="179" text-anchor="end">${number(ymin)}</text>
@@ -96,7 +96,7 @@ section{width:${theme.widthPt}pt;height:${theme.heightPt}pt;padding:36pt 56pt 29
 section:last-child{break-after:auto}
 header,footer{display:flex;justify-content:space-between;border-bottom:1px solid currentColor;color:${theme.accent};padding-bottom:10pt;font-weight:700;font-size:18pt}
 footer{border-bottom:0;border-top:1px solid currentColor;padding:10pt 0 0;font-size:12pt;color:${theme.muted}}a{color:inherit}
-main{padding:32pt 0;align-self:stretch;display:flex;flex-direction:column;justify-content:center;gap:16pt;overflow-wrap:break-word}
+main{padding:32pt 0;align-self:stretch;display:flex;flex-direction:column;justify-content:center;gap:16pt;overflow-wrap:break-word;word-break:keep-all}
 h1{font-size:31pt;line-height:1.1;margin:0 0 16pt}p{font-size:19pt;line-height:1.36;margin:8pt 0}
 .formula{background:#e4f2ed;border-left:3pt solid ${theme.accent};padding:9pt 16pt;font-size:21pt}
 .katex-display{margin:.28em 0}
